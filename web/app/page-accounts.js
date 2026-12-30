@@ -389,7 +389,10 @@
 
     state.busy = true;
     try {
-      await C.http.patch("/api/v1/admin/accounts/" + encodeURIComponent(acc.username), { is_active: !activating });
+      var result = await C.http.patch("/api/v1/admin/accounts/" + encodeURIComponent(acc.username), { is_active: activating });
+      if (!result.account || result.account.is_active !== activating) {
+        throw new Error("账号状态未更新，请刷新后重试");
+      }
       C.ui.toast(activating ? "账号已启用" : "账号已停用", "ok");
       refresh();
     } catch (err) {

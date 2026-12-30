@@ -77,7 +77,7 @@ fun HomeScreen(
         }.toMap()
     }
     val purchaserLoggedIn = session?.role == "purchaser"
-    LaunchedEffect(session?.username, session?.role) {
+    LaunchedEffect(session?.localOwner, session?.role) {
         if (session?.role == "purchaser") {
             syncManager?.refreshWeeklyStatus()
         }

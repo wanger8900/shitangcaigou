@@ -285,10 +285,11 @@ fun NewOrderScreen(
     val commonStore = app.commonData
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
-    val ownerUsername: String? = session?.username?.takeIf { session.role == "purchaser" }
+    val ownerUsername: String? = session?.localOwner?.takeIf { session.role == "purchaser" }
     var commonData by remember(ownerUsername) { mutableStateOf(commonStore.load(ownerUsername)) }
-    val initialLoadNo = remember(existingOrderNo) { existingOrderNo ?: newOrderNo() }
-    var fixedOrderNo by rememberSaveable(existingOrderNo) { mutableStateOf(initialLoadNo) }
+    var fixedOrderNo by rememberSaveable(existingOrderNo) { mutableStateOf(existingOrderNo ?: newOrderNo()) }
+    // 重建后按已恢复的草稿号回读。连续记下一单时不再次加载旧草稿。
+    val initialLoadNo = remember(existingOrderNo) { fixedOrderNo }
     var editingExisting by remember(existingOrderNo) { mutableStateOf(existingOrderNo) }
     var showItemShortcuts by remember { mutableStateOf(false) }
 
@@ -576,8 +577,8 @@ fun NewOrderScreen(
                 draftStatus = "草稿暂未保存：${error.message ?: "本机存储暂时不可用"}。当前输入仍在页面中，可点“重试保存草稿”。"
             }
     }
-    val canPersistOnDispose by rememberUpdatedState(editingExisting == null && draftReadyToPersist(currentForm))
-    val isEmptyOnDispose by rememberUpdatedState(editingExisting == null && !formNonEmpty && photos.isEmpty())
+    val canPersistOnDispose by rememberUpdatedState(loaded && editingExisting == null && draftReadyToPersist(currentForm))
+    val isEmptyOnDispose by rememberUpdatedState(loaded && editingExisting == null && !formNonEmpty && photos.isEmpty())
 
     // 保存成功后回到表单顶部，确保“已保存，可继续记下一家”和“查看这一单”始终可见。
     LaunchedEffect(savedHint, fixedOrderNo) {

@@ -51,7 +51,7 @@ fun CommonItemsScreen(
     val store = (context.applicationContext as CanteenApp).commonData
     val scope = rememberCoroutineScope()
     val session by syncManager.session.collectAsState()
-    val owner = session?.takeIf { it.role == "purchaser" }?.username
+    val owner = session?.takeIf { it.role == "purchaser" }?.localOwner
     val readOnly = session?.role == "admin"
     var data by remember(owner) { mutableStateOf(store.load(owner)) }
     var query by remember { mutableStateOf("") }

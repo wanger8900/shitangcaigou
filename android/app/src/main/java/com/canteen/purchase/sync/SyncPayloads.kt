@@ -127,6 +127,7 @@ object SyncPayloads {
             "client_photo_id" to photo.photoId,
             "order_no" to photo.orderNo,
             "photo_role" to photoRoleToApi(photo.category),
+            "category" to categoryToApi(photo.category),
             "source" to sourceToApiV1(photo.source),
             "captured_at" to TimeUtils.normalizePurchasedAt(photo.eventTime),
             "watermark_version" to "r9-single-v1"

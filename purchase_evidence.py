@@ -19,7 +19,7 @@ from typing import Any
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 
-from sqlalchemy import DateTime, Integer, String, select
+from sqlalchemy import DateTime, Integer, String, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -49,6 +49,12 @@ _ISO_SUFFIX = re.compile(
 # R9 §2 单图协议（v1）角色与来源
 _V1_ROLES = {"item_scale", "order_receipt", "reweigh", "supplement"}
 _V1_SOURCES = {"camera", "gallery"}
+_V1_CATEGORIES = {
+    "order_receipt": ("receipt", "payment"),
+    "item_scale": ("scale", "goods"),
+    "reweigh": ("reweigh",),
+    "supplement": ("supplement",),
+}
 _CLIENT_PHOTO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _IDENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _WATERMARK_VERSION = "r9-single-v1"
@@ -172,6 +178,19 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def ensure_photo_directory(root: Path, relative: Path) -> None:
+    """并发首次上传时，逐级创建并校验已存在的目录，再解析文件路径。"""
+    parent = root
+    if relative.anchor or ".." in relative.parts:
+        raise EvidenceValidationError("照片保存路径不合法")
+    for part in relative.parts:
+        parent = parent / part
+        parent.mkdir(exist_ok=True)
+        parent = parent.resolve(strict=True)
+        if root not in parent.parents:
+            raise EvidenceValidationError("照片保存路径不合法")
+
+
 def _atomic_write(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=".upload_", dir=str(target.parent))
@@ -222,6 +241,7 @@ class EvidencePhotoV1(EvidenceBase):
     draft_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     line_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
     client_line_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    category: Mapped[str | None] = mapped_column(String(32), nullable=True)
     photo_role: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     source: Mapped[str] = mapped_column(String(20), nullable=False)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -262,6 +282,9 @@ class EvidenceService:
 
     def create_tables(self) -> None:
         EvidenceBase.metadata.create_all(self.store.engine)
+        with self.store.engine.begin() as conn:
+            if "category" not in {col["name"] for col in inspect(conn).get_columns("evidence_photos_v1")}:
+                conn.execute(text("ALTER TABLE evidence_photos_v1 ADD COLUMN category VARCHAR(32)"))
 
     # ---------- 序列化 ----------
     def _to_dict(self, row: EvidencePhoto) -> dict[str, Any]:
@@ -306,6 +329,9 @@ class EvidenceService:
             "client_line_id": row.client_line_id,
             "line_ref": line_ref,
             "photo_role": row.photo_role,
+            "category": row.category or _V1_CATEGORIES[row.photo_role][0],
+            "taken_at": _iso(row.captured_at),
+            "watermarked_sha256": row.photo_sha256,
             "source": row.source,
             "captured_at": _iso(row.captured_at),
             "imported_at": _iso(row.imported_at) if row.imported_at else None,
@@ -564,8 +590,11 @@ class EvidenceService:
             )
 
         rel_dir = Path("orders") / order_no
-        original_rel = (rel_dir / f"{photo_id}_original{original_ext}").as_posix()
-        watermarked_rel = (rel_dir / f"{photo_id}_watermarked{watermarked_ext}").as_posix()
+        # 并发重传各写独立路径，回滚只清理当前请求自己的文件。
+        attempt = uuid.uuid4().hex
+        original_rel = (rel_dir / f"{photo_id}_{attempt}_original{original_ext}").as_posix()
+        watermarked_rel = (rel_dir / f"{photo_id}_{attempt}_watermarked{watermarked_ext}").as_posix()
+        ensure_photo_directory(self.root, rel_dir)
         original_path = (self.root / original_rel).resolve()
         watermarked_path = (self.root / watermarked_rel).resolve()
         if self.root not in original_path.parents or self.root not in watermarked_path.parents:
@@ -668,6 +697,7 @@ class EvidenceService:
         line_no: int | None,
         client_line_id: str | None,
         photo_role: str,
+        category: str | None = None,
         source: str,
         captured_at: str,
         imported_at: str | None,
@@ -706,6 +736,11 @@ class EvidenceService:
             self._safe_ident(draft_id, "draft_id")
         if photo_role not in _V1_ROLES:
             raise EvidenceValidationError("photo_role 只能是 item_scale、order_receipt、reweigh、supplement")
+        category = category or _V1_CATEGORIES[photo_role][0]
+        if category not in _V1_CATEGORIES[photo_role]:
+            raise EvidenceValidationError("照片类别与用途不一致")
+        if source == "album":
+            source = "gallery"
         if source not in _V1_SOURCES:
             raise EvidenceValidationError("source 只能是 camera 或 gallery")
         captured_dt = _parse_aware_time(captured_at)
@@ -744,17 +779,20 @@ class EvidenceService:
         elif photo_role == "reweigh":
             raise EvidenceValidationError("复称照必须绑定已保存采购单")
 
-        existing = self._get_v1_row(client_photo_id)
-        if existing is not None:
-            same = (
+        def matches(existing: EvidencePhotoV1) -> bool:
+            return (
                 existing.photo_sha256 == actual_hash
                 and existing.order_no == order_no
                 and existing.draft_id == draft_id
                 and existing.photo_role == photo_role
+                and (existing.category or _V1_CATEGORIES[photo_role][0]) == category
                 and existing.line_no == line_no
                 and existing.reweigh_version == reweigh_version
             )
-            if same:
+
+        existing = self._get_v1_row(client_photo_id)
+        if existing is not None:
+            if matches(existing):
                 return self._v1_to_dict(existing, duplicate=True), True
             raise EvidenceConflictError("同一 client_photo_id 已存在且内容或元数据不同，拒绝覆盖")
 
@@ -781,6 +819,7 @@ class EvidenceService:
             anchor = "order"
         server_photo_id = "P" + uuid.uuid4().hex[:12]
         rel = Path("archive") / date_dir / f"{owner}__{anchor}__{photo_role}__{server_photo_id}.jpg"
+        ensure_photo_directory(self.root, rel.parent)
         target = (self.root / rel).resolve()
         if self.root not in target.parents:
             raise EvidenceValidationError("照片保存路径不合法")
@@ -795,6 +834,7 @@ class EvidenceService:
             line_no=line_no,
             client_line_id=client_line_id,
             photo_role=photo_role,
+            category=category,
             source=source,
             captured_at=captured_dt,
             imported_at=imported_dt,
@@ -823,7 +863,7 @@ class EvidenceService:
             except OSError:
                 pass
             existing = self._get_v1_row(client_photo_id)
-            if existing is not None and existing.photo_sha256 == actual_hash:
+            if existing is not None and matches(existing):
                 return self._v1_to_dict(existing, duplicate=True), True
             raise EvidenceConflictError("照片编号或文件内容并发冲突，拒绝覆盖") from exc
         return self._v1_to_dict(row, duplicate=False), False
@@ -931,22 +971,21 @@ class EvidenceService:
         all_valid = True
         for photo in photos:
             category_counts[photo["category"]] = category_counts.get(photo["category"], 0) + 1
-            row = self._get_row(photo["photo_id"])
-            assert row is not None
             checks: dict[str, Any] = {}
-            for variant in ("original", "watermarked"):
-                path = self.root / (
-                    row.original_rel_path if variant == "original" else row.watermarked_rel_path
-                )
+            if photo.get("schema_version") == _WATERMARK_VERSION:
+                variants = {"final": (photo["archived_path"], photo["sha256"], photo["size_bytes"])}
+            else:
+                row = self._get_row(photo["photo_id"])
+                assert row is not None
+                variants = {
+                    "original": (row.original_rel_path, row.original_sha256, row.original_size),
+                    "watermarked": (row.watermarked_rel_path, row.watermarked_sha256, row.watermarked_size),
+                }
+            for variant, (relative, expected_hash, expected_size) in variants.items():
+                path = self.root / relative
                 exists = path.is_file()
                 size = path.stat().st_size if exists else 0
                 digest = _sha256(path.read_bytes()) if exists else None
-                expected_hash = (
-                    row.original_sha256 if variant == "original" else row.watermarked_sha256
-                )
-                expected_size = (
-                    row.original_size if variant == "original" else row.watermarked_size
-                )
                 checks[variant] = {
                     "exists": exists,
                     "size_ok": exists and size == expected_size,
@@ -958,7 +997,7 @@ class EvidenceService:
                 checks[variant]["exists"]
                 and checks[variant]["size_ok"]
                 and checks[variant]["sha256_ok"]
-                for variant in ("original", "watermarked")
+                for variant in checks
             )
             all_valid = all_valid and valid
             items.append({"photo": photo, "checks": checks, "valid": valid})

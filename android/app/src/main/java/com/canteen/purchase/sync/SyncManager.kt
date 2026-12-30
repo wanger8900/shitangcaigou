@@ -51,6 +51,7 @@ data class WeeklyStatus(
     val confirmationCount: Int,
     /** 采购时间/行更正把原已确认周的单据全部调出后，原确认失效且当前无数据（不等于零采购）。 */
     val confirmationInvalidated: Boolean = false,
+    val fingerprint: String = "",
     val invalidatedReason: String? = null
 ) {
     companion object {
@@ -69,6 +70,7 @@ data class WeeklyStatus(
                 hasData = obj.optBoolean("has_data", false),
                 orderCount = obj.optInt("order_count", 0),
                 orderNos = nos,
+                fingerprint = obj.optString("current_data_fingerprint"),
                 status = obj.optString("status", "not_received"),
                 submissionConfirmed = obj.optBoolean("submission_confirmed", false),
                 needsReconfirmation = obj.optBoolean("needs_reconfirmation", false),
@@ -217,7 +219,7 @@ class SyncManager(
 
     /** 刷新分列计数，只统计当前登录账号归属的待办；未登录时为空。 */
     suspend fun refreshQueueSplit() {
-        val owner = _session.value?.username
+        val owner = _session.value?.localOwner
         val states = dao.getSyncStates().filter { it.ownerUsername == owner }
         _queueSplit.value = QueuePolicy.split(states)
     }
@@ -319,9 +321,9 @@ class SyncManager(
         // 启动即确立升级截止时间（已有则不回写），保证自动登录路径下旧记录判定一致。
         withContext(Dispatchers.IO) { appState.ensureLegacyCutoff() }
         // B1：仅“自动登录”偏好开启且会话有效才冷启动恢复；只记住密码不自动回登。
-        val stored = withContext(Dispatchers.IO) { sessionStore.load(autoLoginOnly = true) }
+        val stored = withContext(Dispatchers.IO) { sessionStore.load(autoLoginOnly = true)?.let(sessionStore::scoped) }
         _session.value = stored
-        repository.setActiveSession(stored?.username, stored?.role)
+        repository.setActiveSession(stored?.localOwner, stored?.role)
         clearReviewState()
         // R7：按账号+服务恢复“主动暂停”闭锁；重启/网络恢复不得自动重传，需本人继续。
         cancelLatched = stored != null &&
@@ -369,21 +371,21 @@ class SyncManager(
         if (token.isEmpty() || expiresAt.isEmpty() || user == null) {
             throw SyncApiException("登录响应缺少会话信息")
         }
-        val session = AccountSession(
+        val session = sessionStore.scoped(AccountSession(
             serverUrl = serverUrl,
             username = user.optString("username"),
             displayName = user.optString("display_name", user.optString("username")),
             role = user.optString("role", "purchaser"),
             token = token,
             expiresAt = expiresAt
-        )
+        ))
         withContext(Dispatchers.IO) {
             sessionStore.save(session, rememberPassword = rememberPassword, autoLogin = autoLogin, password = password)
             appState.ensureLegacyCutoff()
             appState.setSyncPaused(session.serverUrl, session.username, paused = false)
         }
         _session.value = session
-        repository.setActiveSession(session.username, session.role)
+        repository.setActiveSession(session.localOwner, session.role)
         clearReviewState()
         refreshQueueSplit()
         cancelLatched = false
@@ -438,7 +440,7 @@ class SyncManager(
         if (current.role != "purchaser") {
             throw IllegalStateException("管理员为只读角色，不能认领采购资料")
         }
-        val count = repository.claimUnownedOrders(current.username)
+        val count = repository.claimUnownedOrders(current.localOwner)
         _message.value = if (count > 0) {
             "已将 $count 张旧离线采购单及其复称、照片确认归属当前账号，等待自动同步"
         } else {
@@ -474,7 +476,7 @@ class SyncManager(
     /** 仅仪器测试注入会话：不落盘，用于校验账号已登录后的界面分支。 */
     internal fun setSessionForTest(session: AccountSession?) {
         _session.value = session
-        repository.setActiveSession(session?.username, session?.role)
+        repository.setActiveSession(session?.localOwner, session?.role)
     }
 
     /** 手动同步/重试（含冲突项）；与自动续传共用互斥锁，绝不并发重复上传。 */
@@ -495,7 +497,7 @@ class SyncManager(
         }
         val outcome = performSync(current, manual = true)
         if (outcome == null) return@withContext "正在同步中"
-        if (_session.value?.username == current.username) {
+        if (_session.value?.localOwner == current.localOwner) {
             _message.value = outcome.message
         }
         outcome.message
@@ -515,7 +517,7 @@ class SyncManager(
             return runSync(session, manual)
         } catch (e: Exception) {
             val failedMessage = "同步中断：${e.message ?: "未知错误"}；本地资料未丢失，可重试"
-            if (_session.value?.username == session.username) _message.value = failedMessage
+            if (_session.value?.localOwner == session.localOwner) _message.value = failedMessage
             return SyncOutcome(
                 message = failedMessage,
                 confirmed = 0,
@@ -536,7 +538,7 @@ class SyncManager(
     }
 
     private suspend fun runSync(session: AccountSession, manual: Boolean): SyncOutcome {
-        val owner = session.username
+        val owner = session.localOwner
         val states = dao.getSyncStates().associateBy { it.itemKey }.toMutableMap()
 
         suspend fun save(state: SyncStateEntity) {
@@ -612,7 +614,7 @@ class SyncManager(
         var currentSession = true
 
         fun sessionStillCurrent(): Boolean =
-            _session.value?.username == owner && _session.value?.token == session.token
+            _session.value?.localOwner == owner && _session.value?.token == session.token
 
         for (order in formalOrders) {
             if (authExpired || !sessionStillCurrent() || cancelRequested) break
@@ -758,11 +760,23 @@ class SyncManager(
             }
 
             // 2) 复称事件按 行号 + 版本升序，expected_version = version - 1
+            val byVersion = events.associateBy { it.lineNo to it.version }
             for (event in events) {
                 if (authExpired || !sessionStillCurrent() || cancelRequested) break
                 val key = SyncItemTypes.reweighKey(event.eventId)
                 var state = stateFor(SyncItemTypes.REWEIGH, key, order.orderNo)
                 if (state.ownerUsername != owner || !shouldAttempt(state)) continue
+                // 版本号相等不能证明服务器上的上一版就是本机那次复称。
+                if (event.version > 1) {
+                    val previous = byVersion[event.lineNo to (event.version - 1)]
+                    val prior = previous?.let { states[SyncItemTypes.reweighKey(it.eventId)] }
+                    if (prior?.status != SyncStatus.CONFIRMED || prior.ownerUsername != owner) {
+                        val conflict = prior == null || prior.status == SyncStatus.CONFLICT
+                        setState(state, if (conflict) SyncStatus.CONFLICT else SyncStatus.FAILED,
+                            "上一版复称尚未确认，请先核对上一版", retryable = !conflict && prior?.retryable == true)
+                        continue
+                    }
+                }
                 state = setState(state, SyncStatus.UPLOADING, null, true, state.attempts + 1)
                 val payload = SyncPayloads.buildReweighPayload(event)
                 try {
@@ -993,6 +1007,7 @@ class SyncManager(
                 session.token,
                 "/api/v1/purchaser/review-tasks"
             )
+            if (_session.value?.token != session.token) return
             when {
                 result.code == 200 -> {
                     val tasks = mutableListOf<ReviewTask>()
@@ -1198,7 +1213,7 @@ class SyncManager(
      */
     private suspend fun refreshReviewStatesInternal(session: AccountSession) {
         if (_session.value?.token != session.token || session.role != "purchaser") return
-        val owner = session.username
+        val owner = session.localOwner
         val orderNos = dao.getFormalOrders()
             .filter { it.ownerUsername == owner }
             .map { it.orderNo }
@@ -1229,14 +1244,15 @@ class SyncManager(
             val item = itemObj?.let {
                 ReviewBatchMatcher.BatchItem(
                     effectiveVersion = it.optInt("effective_version", 0),
-                    latestEventVersion = it.optJSONObject("latest_event")?.optInt("version", 0) ?: 0,
+                    latestEventVersion = it.optInt("latest_event_version",
+                        it.optJSONObject("latest_event")?.optInt("version", 0) ?: 0),
                     weeklyStatus = it.optString("weekly_confirmation_status")
                         .takeIf { w -> w.isNotBlank() && w != "null" },
                     ownerUsername = it.optString("owner_username").takeIf { o -> o.isNotBlank() },
                     voided = it.optBoolean("voided", false)
                 )
             }
-            val needDetail = ReviewBatchMatcher.needsDetail(snapshot, item, owner)
+            val needDetail = ReviewBatchMatcher.needsDetail(snapshot, item, session.username)
             when {
                 !needDetail -> {
                     // 版本/事件/周确认状态无变更：仅刷新同步时间，不逐单拉详情。
@@ -1403,6 +1419,7 @@ class SyncManager(
                 session.token,
                 "/api/v1/weekly-confirmations/status"
             )
+            if (_session.value?.token != session.token) return
             when {
                 result.code == 200 -> {
                     val obj = result.json()
@@ -1433,13 +1450,13 @@ class SyncManager(
         }
         // 第三阶段修复：只按“单据所属北京时间自然周”判断本地同步状态；
         // 旧周的待传/失败/冲突不再阻塞新周，同一周内未确认项仍阻止确认。
-        val effectiveTimes = dao.getReviewStates(current.username)
+        val effectiveTimes = dao.getReviewStates(current.localOwner)
             .mapNotNull { ReviewSnapshot.parse(it) }
             .let { effectiveTimeMap(it) }
         val localScope = WeeklyPeriod.scope(
             orders = dao.getFormalOrders(),
             states = dao.getSyncStates(),
-            owner = current.username,
+            owner = current.localOwner,
             weekStart = weekStart,
             effectivePurchasedAtByOrder = effectiveTimes
         )
@@ -1463,7 +1480,14 @@ class SyncManager(
         }
         val wasReconfirm = status.needsReconfirmation || status.confirmationInvalidated
         try {
+            if (status.fingerprint.isBlank() || status.orderNos.toSet() != localOrderNos.toSet() ||
+                _session.value?.token != current.token) {
+                val msg = "本机与服务器周资料不一致，请刷新并核对全部单据后确认"
+                _message.value = msg
+                return@withContext msg
+            }
             val payload = JSONObject().put("week_start", weekStart)
+                .put("expected_fingerprint", status.fingerprint)
             val result = api.postJson(
                 current.serverUrl,
                 current.token,
@@ -1501,7 +1525,7 @@ class SyncManager(
                     clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
                     "登录已失效，请重新登录"
                 }
-                else -> result.errorDetail()
+                else -> result.errorDetail().also { _message.value = it }
             }
         } catch (e: SyncApiException) {
             "确认失败：${e.message ?: "网络异常，请重试"}"
