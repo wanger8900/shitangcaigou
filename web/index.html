@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>食堂账目后台</title>
+<link rel="stylesheet" href="/admin-assets/admin.css?v=20261229lan1">
+</head>
+<body>
+
+<!-- 登录视图 -->
+<div id="login-view" class="login-page" data-testid="login-view">
+  <main class="login-card">
+    <div class="login-brand">
+      <div class="logo">食</div>
+      <div class="login-brand-text">
+        <b>食堂账目后台</b>
+      </div>
+    </div>
+    <h1>管理员登录</h1>
+    <p class="subtitle">仅管理员账号可进入本后台</p>
+    <form id="login-form" data-testid="login-form" autocomplete="off">
+      <label>管理员账号
+        <input id="login-username" data-testid="login-username" name="username" type="text" placeholder="请输入管理员账号" required autocomplete="username">
+      </label>
+      <label>密码
+        <span class="password-field">
+          <input id="login-password" data-testid="login-password" name="password" type="password" placeholder="请输入密码" required autocomplete="current-password">
+          <button type="button" id="login-password-toggle" data-testid="password-toggle" class="eye-btn" aria-label="显示密码" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="/admin-assets/icons.svg#photos"></use></svg>
+          </button>
+        </span>
+      </label>
+      <button type="submit" id="login-submit" data-testid="login-submit" class="btn primary wide">登录</button>
+      <div id="login-error" data-testid="login-error" class="form-error" role="alert"></div>
+    </form>
+  </main>
+</div>
+
+<!-- 应用视图 -->
+<div id="app-view" data-testid="app-view" hidden>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">
+        <div class="logo">食</div>
+        <div><b>食堂账目后台</b></div>
+      </div>
+      <div class="nav-title">目录</div>
+      <nav class="nav" aria-label="管理后台目录">
+        <div class="nav-item active" id="nav-review" data-page="review" data-testid="nav-review" role="button" tabindex="0"><span class="num-badge">1</span>核对单据</div>
+        <div class="nav-item" id="nav-ledger" data-page="ledger" data-testid="nav-ledger" role="button" tabindex="0"><span class="num-badge">2</span>账目</div>
+        <div class="nav-item" id="nav-export" data-page="export" data-testid="nav-export" role="button" tabindex="0"><span class="num-badge">3</span>导出账目</div>
+        <div class="nav-item" id="nav-accounts" data-page="accounts" data-testid="nav-accounts" role="button" tabindex="0"><span class="num-badge">4</span>管理账号</div>
+      </nav>
+      <div class="side-foot">
+        <div class="user">
+          <div class="avatar" id="user-avatar">管</div>
+          <div><b id="user-label">管理员</b><span id="user-role">管理员</span></div>
+        </div>
+        <button type="button" id="logout-btn" data-testid="logout" class="btn text">退出</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="top">
+        <div class="top-title">
+          <h1 id="page-title">核对单据</h1>
+        </div>
+        <div class="top-actions" id="top-actions"></div>
+      </header>
+      <div id="page-host">
+        <section id="page-review" class="page-view" data-page="review"></section>
+        <section id="page-ledger" class="page-view" data-page="ledger" hidden></section>
+        <section id="page-export" class="page-view" data-page="export" hidden></section>
+        <section id="page-accounts" class="page-view" data-page="accounts" hidden></section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<div id="modal-root"></div>
+
+<div id="lightbox" class="lightbox" hidden>
+  <button type="button" id="lightbox-close" class="lightbox-close" aria-label="关闭大图">×</button>
+  <img id="lightbox-img" alt="照片大图">
+</div>
+
+<script src="/admin-assets/app/core.js?v=20261229lan1"></script>
+<script src="/admin-assets/app/page-review.js?v=20261229lan1"></script>
+<script src="/admin-assets/app/page-ledger.js?v=20261229lan1"></script>
+<script src="/admin-assets/app/page-export.js?v=20261229lan1"></script>
+<script src="/admin-assets/app/page-accounts.js?v=20261230create"></script>
+<script src="/admin-assets/app/main.js?v=20261229lan1"></script>
+</body>
+</html>
