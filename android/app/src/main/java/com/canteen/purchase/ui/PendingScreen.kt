@@ -149,10 +149,10 @@ fun PendingScreen(
 
     val isPurchaser = session?.role == "purchaser"
     val isAdmin = session?.role == "admin"
-    val currentUsername = session?.username
+    val currentUsername = session?.localOwner
     val refreshScopeKey = if (isPurchaser && session != null) {
         val ws = weekly?.weekStart?.takeIf { it.isNotBlank() } ?: TimeUtils.currentBeijingWeekStart()
-        val snapshot = WeeklyPeriod.scope(orders, states, session.username, ws, effectiveTimes)
+        val snapshot = WeeklyPeriod.scope(orders, states, session.localOwner, ws, effectiveTimes)
         "${ws}:${snapshot.orders.size}:${snapshot.relevantStates.size}:${snapshot.relevantStates.count { it.status == SyncStatus.CONFIRMED }}:${snapshot.allConfirmed}"
     } else ""
     LaunchedEffect(currentUsername, session?.role) {
@@ -683,7 +683,7 @@ fun PendingScreen(
                             weekly = weekly,
                             states = states,
                             orders = orders,
-                            owner = session?.username ?: "",
+                            owner = session?.localOwner ?: "",
                             syncing = syncing,
                             actionMessage = null,
                             reviewSnapshots = reviewSnapshots,

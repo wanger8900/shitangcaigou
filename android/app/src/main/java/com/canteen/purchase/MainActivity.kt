@@ -117,7 +117,7 @@ private fun CanteenRoot() {
         syncManager.requestAutoSync(immediate = true)
     }
 
-    LaunchedEffect(session?.username, session?.role) {
+    LaunchedEffect(session?.localOwner, session?.role) {
         recordsUiState.resetForSession()
         recordsUiState.listState.scrollToItem(0, 0)
     }

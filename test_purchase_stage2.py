@@ -543,6 +543,13 @@ class R1BackendReworkTests(Stage2ApiBase):
 
     def _confirm_week(self, token: str, week_start: str | None = None):
         payload = {} if week_start is None else {"week_start": week_start}
+        status = self.client.get(
+            "/api/v1/weekly-confirmations/status",
+            params={"week_start": week_start} if week_start else {},
+            headers=self.headers(token),
+        )
+        if status.status_code == 200:
+            payload["expected_fingerprint"] = status.json()["current_data_fingerprint"]
         return self.client.post(
             "/api/v1/weekly-confirmations",
             json=payload,

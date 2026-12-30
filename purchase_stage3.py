@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import (
     Boolean,
@@ -33,6 +33,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     select,
+    text,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -47,6 +48,7 @@ from purchase import (
 )
 from purchase_store import (
     OrderConflictError,
+    PurchaseOrder,
     PurchaseStore,
     StoreValidationError,
 )
@@ -565,8 +567,8 @@ class Stage3Service:
             photos.append(
                 {
                     **item,
-                    "original_url": f"{base}/original",
-                    "watermarked_url": f"{base}/watermarked",
+                    "original_url": item.get("final_url") or f"{base}/original",
+                    "watermarked_url": item.get("final_url") or f"{base}/watermarked",
                 }
             )
         return photos
@@ -716,8 +718,8 @@ class Stage3Service:
                 photos_map[no] = [
                     {
                         **item,
-                        "original_url": f"/api/v1/orders/{no}/photos/{item['photo_id']}/original",
-                        "watermarked_url": f"/api/v1/orders/{no}/photos/{item['photo_id']}/watermarked",
+                        "original_url": item.get("final_url") or f"/api/v1/orders/{no}/photos/{item['photo_id']}/original",
+                        "watermarked_url": item.get("final_url") or f"/api/v1/orders/{no}/photos/{item['photo_id']}/watermarked",
                     }
                     for item in items
                 ]
@@ -1270,9 +1272,10 @@ class Stage3Service:
         *,
         actor: str,
         role: str,
+        before_commit: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         with self._mutation_lock:
-            return self._add_review_event_inner(order_no, payload, actor=actor, role=role)
+            return self._add_review_event_inner(order_no, payload, actor=actor, role=role, before_commit=before_commit)
 
     def _add_review_event_inner(
         self,
@@ -1281,6 +1284,7 @@ class Stage3Service:
         *,
         actor: str,
         role: str,
+        before_commit: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         key = _order_no(order_no)
         event_id = _clean_text(payload.get("event_id"), "event_id", required=True, max_len=160)
@@ -1788,6 +1792,8 @@ class Stage3Service:
                 )
                 session.add(row)
                 try:
+                    if before_commit:
+                        before_commit(session)
                     session.commit()
                 except IntegrityError as exc:
                     session.rollback()
@@ -1923,6 +1929,10 @@ class Stage3Service:
                     "correction_status": state.get("correction_status"),
                     "correction_status_label": state.get("correction_status_label"),
                     "latest_event": state.get("latest_event"),
+                    # 更正申请与驳回不一定改动有效单据或普通复核结论。
+                    "latest_event_version": max(
+                        (event["version"] for event in state["review_history"]), default=0
+                    ),
                     "content_fingerprint": state.get("content_fingerprint"),
                     "owner_username": state.get("owner_username"),
                     "server_received_at": order.get("server_received_at"),
@@ -2097,6 +2107,24 @@ class Stage3Service:
             detail, rows, legacy_case, purchased_at=effective.get("purchased_at")
         )
 
+    @staticmethod
+    def _lock_balance(session, key: str) -> None:
+        """锁住同一单的余额直到流水提交，跨 worker 共用数据库锁。"""
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("BEGIN IMMEDIATE"))
+        else:
+            session.execute(
+                select(PurchaseOrder.order_no)
+                .where(PurchaseOrder.order_no == key).with_for_update()
+            ).one()
+
+    @staticmethod
+    def _locked_ledger(session, key: str) -> list[FinanceEntry]:
+        return list(session.scalars(
+            select(FinanceEntry).where(FinanceEntry.order_no == key)
+            .order_by(FinanceEntry.entry_date, FinanceEntry.created_at, FinanceEntry.id)
+        ))
+
     def add_finance_entry(
         self,
         order_no: str,
@@ -2148,6 +2176,7 @@ class Stage3Service:
             if self._voided(events):
                 raise Stage3ConflictError("采购单已作废，不能登记退款或报销流水")
             with self._sf() as session:
+                self._lock_balance(session, key)
                 existing = session.scalars(
                     select(FinanceEntry).where(FinanceEntry.entry_id == entry_id)
                 ).first()
@@ -2163,12 +2192,16 @@ class Stage3Service:
                     )
                     if not same:
                         raise Stage3ConflictError("同一 entry_id 已存在且内容不同，拒绝重复或覆盖")
-                    summary = self._finance_summary_from(detail, self._ledger_rows(key), self._legacy_case_row(key))
+                    summary = self._finance_summary_from(
+                        detail, self._locked_ledger(session, key), session.get(ResolutionCase, f"LEGACY:{key}")
+                    )
                     summary["created"] = False
                     return summary
 
-                current_rows = self._ledger_rows(key)
-                current_summary = self._finance_summary_from(detail, current_rows, self._legacy_case_row(key))
+                current_rows = self._locked_ledger(session, key)
+                current_summary = self._finance_summary_from(
+                    detail, current_rows, session.get(ResolutionCase, f"LEGACY:{key}")
+                )
                 paid = _decimal(current_summary["paid"], "paid")
                 total_refund = _decimal(current_summary["total_refund"], "total_refund")
                 reimbursed = _decimal(current_summary["reimbursed"], "reimbursed")
@@ -2248,6 +2281,7 @@ class Stage3Service:
             if self._voided(events) and action == "recognized":
                 raise Stage3ConflictError("采购单已作废，不能将旧单自报报销计入正式流水")
             with self._sf() as session:
+                self._lock_balance(session, key)
                 existing = session.get(ResolutionCase, case_id)
                 if existing is not None:
                     details = _loads(existing.details_json)
@@ -2275,7 +2309,7 @@ class Stage3Service:
                 if action == "recognized":
                     entry_id = f"LEGACY:{key}:{event_id}"
                     amount = reported
-                    rows = self._ledger_rows(key)
+                    rows = self._locked_ledger(session, key)
                     current_summary = self._finance_summary_from(detail, rows, None)
                     paid = _decimal(current_summary["paid"], "paid")
                     total_refund = _decimal(current_summary["total_refund"], "total_refund")
@@ -2897,6 +2931,19 @@ class Stage3Service:
         return self._assemble_order(order_detail, confirmation)
 
     # ---------- 周报与核对 ----------
+    def effective_date_bounds(self) -> tuple[date, date] | None:
+        orders = self.store.query_orders()
+        if not orders:
+            return None
+        events = self._batch_events([o["order_no"] for o in orders])
+        days = [
+            self._parse_beijing_dt(
+                self._effective_order(o, events.get(o["order_no"], []))["purchased_at"]
+            ).date()
+            for o in orders
+        ]
+        return min(days), max(days)
+
     def build_report(
         self,
         start_date: date,

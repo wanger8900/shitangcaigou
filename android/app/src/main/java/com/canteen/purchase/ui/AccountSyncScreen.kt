@@ -125,8 +125,8 @@ fun AccountSyncScreen(
     var showServiceSettings by remember { mutableStateOf(false) }
     var showMoreActions by remember { mutableStateOf(false) }
     var showSyncHelp by remember { mutableStateOf(false) }
-    val currentUsername = session?.username
-    val commonOwner = session?.takeIf { it.role == "purchaser" }?.username
+    val currentUsername = session?.localOwner
+    val commonOwner = session?.takeIf { it.role == "purchaser" }?.localOwner
     var commonData by remember(commonOwner) { mutableStateOf(appCommonStore.load(commonOwner)) }
     var currentDefaultUnit by remember(commonOwner) { mutableStateOf(commonData.defaultUnit) }
     var currentDefaultPayment by remember(commonOwner) { mutableStateOf(commonData.defaultPayment) }
@@ -135,7 +135,7 @@ fun AccountSyncScreen(
     }
     val refreshScopeKey = if (session?.role == "purchaser" && session != null) {
         val ws = weekly?.weekStart?.takeIf { it.isNotBlank() } ?: TimeUtils.currentBeijingWeekStart()
-        val snapshot = WeeklyPeriod.scope(orders, states, session!!.username, ws, effectiveTimeMap(reviewSnapshots))
+        val snapshot = WeeklyPeriod.scope(orders, states, session!!.localOwner, ws, effectiveTimeMap(reviewSnapshots))
         "${ws}:${snapshot.orders.size}:${snapshot.relevantStates.size}:${snapshot.relevantStates.count { it.status == SyncStatus.CONFIRMED }}:${snapshot.allConfirmed}"
     } else ""
     LaunchedEffect(currentUsername, session?.role, refreshScopeKey) {
@@ -166,7 +166,7 @@ fun AccountSyncScreen(
             LazyColumn(Modifier.fillMaxSize().padding(inset), contentPadding = PaddingValues(14.dp)) {
                 item {
                     if (weeklyPage) {
-                        WeeklyConfirmationCard(weekly, states, orders, current.username, syncing,
+                        WeeklyConfirmationCard(weekly, states, orders, current.localOwner, syncing,
                             weeklyMessage, reviewSnapshots, verifiedReviewOrders,
                             onConfirm = { scope.launch { syncManager.confirmCurrentWeek(); weeklyMessage = syncManager.message.value } },
                             onOpenOrder = onOpenOrder, onRefresh = { refresh() })
@@ -532,7 +532,7 @@ fun AccountSyncScreen(
 
                 val shownMessage = actionError ?: message?.takeUnless { text ->
                     text == "暂无已归属当前账号的采购资料可同步" &&
-                        states.any { it.ownerUsername == current.username }
+                        states.any { it.ownerUsername == current.localOwner }
                 }
                 if (!shownMessage.isNullOrBlank()) {
                     item {
@@ -547,7 +547,7 @@ fun AccountSyncScreen(
                 }
 
                 val issueStates = states.filter {
-                    it.ownerUsername == current.username && it.status != SyncStatus.CONFIRMED
+                    it.ownerUsername == current.localOwner && it.status != SyncStatus.CONFIRMED
                 }
                 val grouped = issueStates.groupBy { it.orderNo }
                 items(grouped.keys.toList(), key = { "sync-order-$it" }) { no ->
@@ -658,7 +658,7 @@ private fun SyncSummaryCard(
     syncing: Boolean,
     split: QueuePolicy.QueueSplit
 ) {
-    val mine = states.filter { it.ownerUsername == owner.username }
+    val mine = states.filter { it.ownerUsername == owner.localOwner }
     val confirmed = mine.count { it.status == SyncStatus.CONFIRMED }
     val failed = mine.count { it.status == SyncStatus.FAILED }
     val conflict = mine.count { it.status == SyncStatus.CONFLICT }

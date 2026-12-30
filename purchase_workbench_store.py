@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from typing import Any
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+from purchase_evidence import EvidenceValidationError, ensure_photo_directory
 
 __all__ = [
     "WorkbenchError",
@@ -240,6 +243,7 @@ class WorkbenchStore:
         actor_username: str,
         actor_display_name: str,
         role: str,
+        transaction: Any = None,
     ) -> dict[str, Any]:
         if conclusion not in _CONCLUSIONS:
             raise WorkbenchValidationError("conclusion 只能是 approved 或 rejected")
@@ -247,7 +251,7 @@ class WorkbenchStore:
         if len(clean_text) > 2000:
             raise WorkbenchValidationError("备注不能超过 2000 字")
         now = _utcnow()
-        with self._session_factory() as session:
+        with (nullcontext(transaction) if transaction is not None else self._session_factory()) as session:
             row = session.scalars(
                 select(AdminReviewNote).where(AdminReviewNote.order_no == order_no)
             ).one_or_none()
@@ -272,6 +276,8 @@ class WorkbenchStore:
                 row.role = role
                 row.text = clean_text
                 row.updated_at = now
+            if transaction is not None:
+                return {"note_id": row.note_id}
             session.commit()
             session.refresh(row)
             return self._note_dict(row)
@@ -359,8 +365,14 @@ class WorkbenchStore:
         final_photo_id = client_photo_id or f"{note_id}-P{secrets.token_urlsafe(6)}"
 
         rel_dir = Path("admin_notes") / note_id
-        original_rel = (rel_dir / f"{final_photo_id}_original{ext_or}").as_posix()
-        watermarked_rel = (rel_dir / f"{final_photo_id}_watermarked{ext_wm}").as_posix()
+        # 并发重传各写独立路径，回滚只清理当前请求自己的文件。
+        attempt = secrets.token_hex(16)
+        original_rel = (rel_dir / f"{final_photo_id}_{attempt}_original{ext_or}").as_posix()
+        watermarked_rel = (rel_dir / f"{final_photo_id}_{attempt}_watermarked{ext_wm}").as_posix()
+        try:
+            ensure_photo_directory(self.evidence_root, rel_dir)
+        except EvidenceValidationError as exc:
+            raise WorkbenchValidationError(str(exc)) from exc
         original_path = (self.evidence_root / original_rel).resolve()
         watermarked_path = (self.evidence_root / watermarked_rel).resolve()
         if self.evidence_root not in original_path.parents or self.evidence_root not in watermarked_path.parents:

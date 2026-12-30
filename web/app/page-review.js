@@ -248,6 +248,7 @@
         var reasonHtml = reason
           ? '<span class="badge amber">' + esc(reason) + "</span>"
           : '<span class="badge ' + badge.tone + '">' + esc(badge.text) + "</span>";
+        if (it.has_pending_correction) reasonHtml = '<span class="badge amber">更正待审</span>';
         html +=
           '<button type="button" class="order' + sel + '" data-no="' + esc(it.order_no) + '">' +
             '<div class="row1"><div class="merchant">' + esc(it.merchant || "—") + "</div>" +
@@ -390,7 +391,7 @@
   }
 
   function groupPhotos(photos) {
-    var order = ["receipt", "payment", "goods", "scale", "reweigh"];
+    var order = ["receipt", "payment", "goods", "scale", "reweigh", "supplement"];
     var groups = {};
     (photos || []).forEach(function (p) {
       (groups[p.category] = groups[p.category] || []).push(p);
@@ -415,12 +416,9 @@
     }
     var groups = groupPhotos(photos);
     var html = "";
-    var globalIndex = 0;
     groups.forEach(function (g) {
       var thumbs = g.items.map(function (p) {
-        var t = photoThumb(p, globalIndex);
-        globalIndex += 1;
-        return t;
+        return photoThumb(p, photos.indexOf(p));
       }).join("");
       html +=
         '<div class="rv-photo-group"><div class="rv-photo-label">' + esc(g.label) + "</div>" +
@@ -450,6 +448,69 @@
     });
     html += "</div>";
     return html;
+  }
+
+  function correctionPanel(data) {
+    var req = data.pending_correction;
+    if (data.voided) return "";
+    if (!req) {
+      var decision = {approved: "更正已生效", rejected: "更正已驳回，保留原值"}[data.correction_status];
+      return decision ? '<p class="rv-decision">' + decision + '</p>' : "";
+    }
+    var changes = (req.diff || []).map(function (d) {
+      var line = ((req.snapshot || {}).lines || []).find(function (l) { return l.line_no === d.line_no; });
+      var label = "采购时间（北京时间）", unit = "";
+      if (line) {
+        label = "第 " + line.line_no + " 行 " + line.name + (d.field === "qty" ? " · 数量" : " · 单价");
+        unit = d.field === "qty" ? line.unit : " 元/" + line.unit;
+      }
+      return '<div class="rv-change"><span>' + esc(label) + '</span><span>' +
+        esc(d.before + unit) + ' → <b>' + esc(d.after + unit) + '</b></span></div>';
+    }).join("");
+    return '<section class="rv-correction"><b>更正待审</b><div>' +
+      esc(req.actor) + ' · ' + esc(req.reason) + '</div>' + changes +
+      '<label>处理理由<input id="rv-reason" required maxlength="1000"></label>' +
+      '<label>核对依据<input id="rv-basis" required maxlength="1000"></label>' +
+      '<div class="rv-actions"><button class="btn danger" id="rv-deny">驳回更正</button>' +
+      '<button class="btn primary" id="rv-accept">同意更正</button></div>' +
+      '<div id="rv-correction-error" role="alert"></div></section>';
+  }
+
+  async function decideCorrection(data, approve) {
+    if (S.submitting || S.detailLoading || S.selected !== data.order_no) return;
+    var error = el("rv-correction-error");
+    var reason = el("rv-reason"), basis = el("rv-basis");
+    if (!reason.value.trim() || !basis.value.trim()) {
+      error.textContent = "请填写处理理由和核对依据";
+      (!reason.value.trim() ? reason : basis).focus();
+      return;
+    }
+    S.submitting = true;
+    el("rv-accept").disabled = el("rv-deny").disabled = true;
+    error.textContent = "处理中…";
+    try {
+      var result = await C.http.post("/api/v1/admin/orders/" + encodeURIComponent(data.order_no) + "/review-events", {
+        action: approve ? "admin_correction" : "admin_correction_reject",
+        event_id: genPhotoId(),
+        request_event_id: data.pending_correction.event_id,
+        reason: reason.value.trim(), basis: basis.value.trim()
+      });
+      var day = C.fmt.dayKey(result.effective_order.purchased_at);
+      var outside = (S.filters.start_date && day < S.filters.start_date) ||
+        (S.filters.end_date && day > S.filters.end_date);
+      C.ui.toast(outside ? "采购日期已改为 " + day + "，已移出当前日期范围" :
+        (approve ? "更正已生效" : "更正已驳回"), "ok");
+      loadList();
+      if (outside) {
+        S.detail = S.selected = null;
+        renderDetailPlaceholder();
+      } else loadDetail(data.order_no);
+    } catch (err) {
+      error.textContent = err.message || "处理失败，请重试";
+      el("rv-accept").disabled = el("rv-deny").disabled = false;
+    } finally {
+      S.submitting = false;
+    }
   }
 
   function renderDetail(data) {
@@ -514,7 +575,7 @@
         '<div class="status-line">' + badges + "</div>" +
       "</div>" +
       '<div class="detail-body">' +
-        issuesHtml +
+        correctionPanel(data) + issuesHtml +
         "<div><div class=\"section-title\"><b>采购明细</b><span>字段与手机录入端一致 · 管理员只读</span></div>" + linesHtml + "</div>" +
         "<div><div class=\"section-title\"><b>凭证照片</b><span>全部照片按类展示，含复称照片 · 点击可看大图</span></div>" + renderPhotosSection(data.photos) + "</div>" +
         "<div><div class=\"section-title\"><b>复核记录</b></div>" + renderNotesSection(data.notes) + "</div>" +
@@ -535,10 +596,18 @@
         '<div class="foot-actions">' +
           '<button type="button" class="btn" id="rv-cancel">取消</button>' +
           '<button type="button" class="btn primary" id="rv-approve">复核通过</button>' +
-          '<button type="button" class="btn danger" id="rv-reject">复核不通过</button>' +
+          '<button type="button" class="btn danger" id="rv-reject">退回补证</button>' +
         "</div>" +
       "</div>";
 
+    if (data.pending_correction || data.voided) {
+      box.querySelector(".rv-note-editor").hidden = true;
+      box.querySelector(".foot-actions").textContent = data.voided ? "已作废，仅供查看" : "请先处理更正申请";
+      if (!data.voided) {
+        el("rv-accept").onclick = function () { decideCorrection(data, true); };
+        el("rv-deny").onclick = function () { decideCorrection(data, false); };
+      }
+    }
     bindDetailEvents(data);
     bindPriceHistory();
     renderPendingPhotos();
@@ -615,7 +684,12 @@
 
   function selectOrder(no, discard) {
     if (!no || S.submitting) return;
-    if (no === S.selected && (S.detailLoading || (S.detail && !S.detailError))) return;
+    if (no === S.selected) {
+      if (S.detailLoading) return;
+      var row = S.list.find(function (it) { return it.order_no === no; });
+      if (S.detail && !S.detailError && row &&
+          !!row.has_pending_correction === !!S.detail.pending_correction) return;
+    }
     var note = el("rv-note-input");
     if (!discard && ((note && note.value.trim()) || S.pendingPhotos.length || S.failedPhotos.length)) {
       C.ui.modal({
@@ -744,6 +818,11 @@
     var no = S.detail.order_no;
     var noteEl = el("rv-note-input");
     var note = noteEl ? noteEl.value.trim() : "";
+    if (action === "reject" && !note) {
+      C.ui.toast("请在复核备注中说明需补充的资料", "err");
+      noteEl.focus();
+      return;
+    }
 
     S.submitting = true;
     setBusy(true);
@@ -775,7 +854,7 @@
         renderFailRow();
         loadDetail(no); // 刷新备注时间线；失败重试区由 S.failedPhotos 保留，不被冲掉
       } else {
-        C.ui.toast(action === "approve" ? "复核通过" : "复核不通过，已记录", "ok");
+        C.ui.toast(action === "approve" ? "复核通过" : "已退回采购人补证", "ok");
         loadList();
         loadDetail(no);
       }

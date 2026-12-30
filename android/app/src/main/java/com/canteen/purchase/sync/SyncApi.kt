@@ -208,7 +208,7 @@ class SyncApi(
     ): HttpResult {
         if (!photo.isFile) throw SyncApiException("本地成品照片缺失，无法上传")
         val boundary = "----CanteenSync${UUID.randomUUID()}"
-        val conn = open(baseUrl, "/api/v1/orders/$orderNo/photos", "POST", token)
+        val conn = open(baseUrl, "/api/v1/orders/$orderNo/photos/v1", "POST", token)
         try {
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             conn.setRequestProperty("Accept", "application/json")

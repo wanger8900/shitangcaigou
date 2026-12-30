@@ -181,7 +181,7 @@ fun OrderDetailScreen(
             }
         }
     }
-    LaunchedEffect(orderNo, session?.username) {
+    LaunchedEffect(orderNo, session?.localOwner) {
         if (session?.role == "purchaser") {
             syncManager?.refreshReviewTasks()
         }

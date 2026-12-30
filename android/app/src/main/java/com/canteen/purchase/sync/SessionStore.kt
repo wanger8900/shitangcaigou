@@ -10,7 +10,9 @@ data class AccountSession(
     val displayName: String,
     val role: String,
     val token: String,
-    val expiresAt: String
+    val expiresAt: String,
+    // Room、待传队列及常用资料共用同一归属键，接口仍使用原始账号。
+    val localOwner: String = "$serverUrl|$username"
 )
 
 /**
@@ -28,6 +30,20 @@ class SessionStore(context: Context) {
 
     init {
         credentials.migrateLegacyPlaintextToken()
+        // 只在升级首次启动记录旧库最后一次已知的服务和账号，后续切换不得重绑。
+        val binding = appContext.getSharedPreferences("purchase_owner_scope", Context.MODE_PRIVATE)
+        if (!binding.contains("legacy")) {
+            val old = credentials.loginPrefs()
+            val legacy = if (old.lastServerUrl != null && old.lastUsername != null)
+                "${old.lastServerUrl}|${old.lastUsername}" else ""
+            check(binding.edit().putString("legacy", legacy).commit())
+        }
+    }
+
+    fun scoped(session: AccountSession): AccountSession {
+        val binding = appContext.getSharedPreferences("purchase_owner_scope", Context.MODE_PRIVATE)
+        val key = "${session.serverUrl}|${session.username}"
+        return session.copy(localOwner = if (binding.getString("legacy", "") == key) session.username else key)
     }
 
     fun validateServerUrl(raw: String): String {

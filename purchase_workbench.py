@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import io
+import uuid
 import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -20,7 +21,9 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from purchase_stage3 import BEIJING_TZ, _week_start_of
+from purchase_stage3 import (
+    BEIJING_TZ, Stage3ConflictError, Stage3NotFoundError, Stage3ValidationError, _week_start_of,
+)
 from purchase_workbench_store import (
     WorkbenchConflictError,
     WorkbenchNotFoundError,
@@ -100,6 +103,7 @@ _CATEGORY_LABELS = {
     "goods": "物品照片",
     "scale": "秤面",
     "reweigh": "复称秤面",
+    "supplement": "补件",
 }
 # 账目树佐证列：复称秤面归入秤面口径，与设计稿一致。
 _LEDGER_EVIDENCE_MAP = {
@@ -112,7 +116,7 @@ _LEDGER_EVIDENCE_MAP = {
 _REVIEW_STATUS_MAP = {
     "reviewed": "approved",
     "pending_review": "pending",
-    "returned": "pending",
+    "returned": "rejected",
     "responded": "pending",
     "needs_rereview": "pending",
     "voided": "none",
@@ -160,6 +164,10 @@ def _beijing_date(iso_text: str | None) -> date | None:
 
 
 def _review_status(entry: dict[str, Any], note: dict[str, Any] | None) -> str:
+    if entry.get("voided"):
+        return "none"
+    if (entry.get("review") or {}).get("latest_event"):
+        return _REVIEW_STATUS_MAP.get(entry.get("review_status"), "pending")
     if note is not None:
         return note["conclusion"]
     return _REVIEW_STATUS_MAP.get(entry.get("review_status") or "", "pending")
@@ -200,16 +208,16 @@ def _photo_view(photo: dict[str, Any], order_no: str) -> dict[str, Any]:
     version = photo.get("reweigh_version")
     label = _CATEGORY_LABELS.get(category, category or "照片")
     if category == "reweigh" and version is not None:
-        label = f"复称秤面（第{version}版）"
+        label = f"第{photo.get('line_no')}行 · 复称秤面（第{version}版）"
     return {
         "photo_id": photo["photo_id"],
         "category": category,
         "category_label": label,
         "version": version,
         "line_no": photo.get("line_no"),
-        "url": f"{base}/watermarked",
-        "original_url": f"{base}/original",
-        "watermarked_url": f"{base}/watermarked",
+        "url": photo.get("final_url") or f"{base}/watermarked",
+        "original_url": photo.get("final_url") or f"{base}/original",
+        "watermarked_url": photo.get("final_url") or f"{base}/watermarked",
         "taken_at": photo.get("taken_at"),
         "uploaded_by": photo.get("uploaded_by"),
     }
@@ -327,11 +335,14 @@ def register_workbench(app: FastAPI) -> None:
             raise HTTPException(status_code=422, detail="日期区间倒置：start_date 不能晚于 end_date")
         if issue_type is not None and issue_type not in CONTRACT_ISSUE_TYPES:
             raise HTTPException(status_code=422, detail="issue_type 取值不合法")
-        today = datetime.now(BEIJING_TZ).date()
-        report = _stage3(request).build_report(
-            start or date(2000, 1, 1),
-            end or date(today.year, today.month, today.day),
-        )
+        if start is None or end is None:
+            bounds = _stage3(request).effective_date_bounds()
+            if not bounds:
+                return []
+            start, end = start or bounds[0], end or bounds[1]
+            if start > end:
+                return []
+        report = _stage3(request).build_report(start, end)
         entries = report.get("orders") or []
         keyword = (q or "").strip().lower()
         result: list[dict[str, Any]] = []
@@ -396,6 +407,7 @@ def register_workbench(app: FastAPI) -> None:
                 "issue_types": _issue_types_for(entry),
                 "reasons": reasons,
                 "review_status": _review_status(entry, note),
+                "has_pending_correction": bool(entry.get("pending_correction_request") and not entry.get("voided")),
                 "purchaser_name": _purchaser_name(entry, deleted),
                 "purchaser_deleted": owner in deleted,
             })
@@ -463,6 +475,10 @@ def register_workbench(app: FastAPI) -> None:
         if issues:
             badges.append({"tone": "amber", "text": "复称差异" if any(a.get("type") in {"short_received", "over_received"} for a in entry["anomalies"]) else "待处理"})
         status = _review_status(entry, note)
+        if entry.get("voided"):
+            badges.append({"tone": "red", "text": "已作废"})
+        elif entry.get("pending_correction_request"):
+            badges.append({"tone": "amber", "text": "更正待审"})
         if status == "pending":
             badges.append({"tone": "blue", "text": "待复核"})
         elif status == "approved":
@@ -482,6 +498,9 @@ def register_workbench(app: FastAPI) -> None:
             "purchaser_name": _purchaser_name(entry, deleted),
             "purchaser_deleted": entry.get("owner_username") in deleted,
             "badges": badges,
+            "voided": entry["voided"],
+            "pending_correction": entry.get("pending_correction_request"),
+            "correction_status": entry["review"].get("correction_status"),
             "issues": issues,
             "issue_types": _issue_types_for(entry),
             "reasons": issues,
@@ -506,7 +525,7 @@ def register_workbench(app: FastAPI) -> None:
     ) -> Any:
         ctx = _require_admin(request)
         stage3 = _stage3(request)
-        if stage3._load_order(order_no) is None:
+        if stage3.store.get_order(order_no) is None:
             raise HTTPException(status_code=404, detail="采购单不存在")
         action = payload.get("action")
         if action not in {"approve", "reject"}:
@@ -514,16 +533,37 @@ def register_workbench(app: FastAPI) -> None:
         conclusion = "approved" if action == "approve" else "rejected"
         note_text = (payload.get("note") or "").strip()
         wb = _wb(request)
+        if action == "reject" and not note_text:
+            raise HTTPException(status_code=422, detail="请填写需补充的资料")
+        event = {
+            "event_id": "WEB-" + uuid.uuid4().hex,
+            "action": "admin_accept" if action == "approve" else "return_for_supplement",
+            "note": note_text,
+            "basis": "管理员核对采购资料" if action == "approve" else "管理员退回补证",
+        }
+        if action == "approve":
+            event["review_method"] = "document_check"
+        note = {}
+
+        def save_note(session):
+            # 结论与备注同事务提交，照片仍使用稳定的 note_id。
+            note.update(wb.upsert_note(
+                order_no, conclusion, note_text, actor_username=ctx.username,
+                actor_display_name=ctx.display_name, role=ctx.role, transaction=session,
+            ))
+
         try:
-            note = wb.upsert_note(
-                order_no,
-                conclusion,
-                note_text,
-                actor_username=ctx.username,
-                actor_display_name=ctx.display_name,
-                role=ctx.role,
-            )
-        except WorkbenchValidationError as exc:
+            with stage3._mutation_lock:
+                if stage3.review_state(order_no).get("pending_correction_request"):
+                    raise Stage3ConflictError("请先处理更正申请")
+                stage3.add_review_event(
+                    order_no, event, actor=ctx.username, role=ctx.role, before_commit=save_note
+                )
+        except Stage3NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Stage3ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (Stage3ValidationError, WorkbenchValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"ok": True, "note_id": note["note_id"], "review_status": conclusion}
 
@@ -612,18 +652,12 @@ def register_workbench(app: FastAPI) -> None:
         q: str | None = Query(default=None),
     ) -> Any:
         _require_admin(request)
-        # 未传日期时按实际单据时间收窄 build_report 区间，避免从 2000 年逐日构建空报表。
-        if not start_date and not end_date:
-            raw_orders = _stage3(request).store.query_orders()
-            bounds = [_beijing_date(o.get("purchased_at")) for o in raw_orders]
-            bounds = [d for d in bounds if d is not None]
-            if bounds:
-                start_date = (min(bounds) - timedelta(days=1)).isoformat()
-                end_date = (max(bounds) + timedelta(days=1)).isoformat()
         entries = _filtered_entries(request, start_date=start_date, end_date=end_date, q=q)
 
         by_day: dict[str, list[dict[str, Any]]] = {}
         for entry in entries:
+            if entry.get("voided"):
+                continue
             day_text = entry.get("purchase_date_beijing") or (_beijing_date(entry.get("purchased_at")) or date.min).isoformat()
             by_day.setdefault(day_text, []).append(entry)
 
@@ -860,6 +894,8 @@ def register_workbench(app: FastAPI) -> None:
         daily: dict[str, Decimal] = {}
         review_labels = {"approved": "复核通过", "rejected": "复核不通过", "pending": "待复核", "none": "无复核"}
         for entry in report.get("orders", []):
+            if entry.get("voided"):
+                continue
             effective = entry.get("effective_order") or entry.get("order_detail") or {}
             day_text = entry.get("purchase_date_beijing") or ""
             present = sorted({p.get("category") for p in entry.get("photos", []) if p.get("category")})

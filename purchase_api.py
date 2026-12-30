@@ -352,6 +352,7 @@ class LoginResponse(BaseModel):
 
 
 class WeeklyConfirmationRequest(BaseModel):
+    expected_fingerprint: str | None = Field(default=None, max_length=64)
     model_config = ConfigDict(extra="forbid", strict=True)
 
     week_start: str | None = Field(
@@ -1281,6 +1282,7 @@ def create_app(
         line_no: str | None = Form(default=None),
         client_line_id: str | None = Form(default=None),
         photo_role: str = Form(...),
+        category: str | None = Form(default=None),
         source: str = Form(...),
         captured_at: str = Form(...),
         imported_at: str | None = Form(default=None),
@@ -1325,6 +1327,7 @@ def create_app(
                 line_no=line_no_value,
                 client_line_id=client_line_id,
                 photo_role=photo_role,
+                category=category,
                 source=source,
                 captured_at=captured_at,
                 imported_at=imported_at,
@@ -1512,6 +1515,11 @@ def create_app(
                 raise HTTPException(
                     status_code=409,
                     detail="本周尚无已同步采购数据，不能确认；无数据不等于零采购",
+                )
+            if payload.expected_fingerprint != state["current_data_fingerprint"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="周资料已变化或缺少核对版本，请刷新并重新核对后确认。旧版客户端请升级。",
                 )
             reason = payload.reason
             if confirmation_type == "cross_week_reconfirmation" and not (reason and reason.strip()):
@@ -1835,7 +1843,7 @@ def create_app(
                             )
                 submitted = len(user_orders) > 0
                 confirmation_state = _weekly_confirmation_state(
-                    store, reweigh_store, evidence, auth, username, start, end
+                    store, reweigh_store, evidence, auth, username, start, end, _get_stage3(request)
                 )
                 confirmation_status = confirmation_state["status"]
                 confirmed = confirmation_state["submission_confirmed"]

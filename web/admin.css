@@ -387,3 +387,14 @@ h1{font-size:28px;line-height:36px;font-weight:800;letter-spacing:-.3px}
   #page-review #rv-detail{grid-template-rows:auto minmax(0,1fr) auto}
   #page-review .review-list-panel .review-list{flex:1}
 }
+
+.rv-correction{display:grid;gap:12px;padding:16px;border:1px solid var(--line);border-radius:12px;overflow-wrap:anywhere}
+.rv-correction>b{font-size:16px;color:var(--amber)}
+.rv-correction label{display:grid;gap:6px}
+.rv-change,.rv-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between}
+.rv-change{background:var(--amber-bg);border-radius:8px;padding:10px}
+.rv-actions{justify-content:flex-end}
+.rv-actions .btn,.rv-correction input{min-height:44px}
+#rv-correction-error{color:var(--red)}
+#rv-correction-error:empty{display:none}
+.rv-decision{color:var(--blue);font-weight:600}

@@ -236,6 +236,13 @@ class Stage3ApiBase(unittest.TestCase):
         body = {"week_start": week_start}
         if reason is not None:
             body["reason"] = reason
+        status = self.client.get(
+            "/api/v1/weekly-confirmations/status",
+            params={"week_start": week_start} if week_start else {},
+            headers=self.headers(token),
+        )
+        if status.status_code == 200:
+            body["expected_fingerprint"] = status.json()["current_data_fingerprint"]
         return self.client.post(
             "/api/v1/weekly-confirmations", json=body, headers=self.headers(token)
         )
