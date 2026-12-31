@@ -404,6 +404,14 @@
     return numFmt.format(n);
   }
 
+  // 后台传回十进制字符串。单价至少展示两位，第三位起保留实际精度。
+  function unitPrice(v) {
+    var parts = /^(\d+)(?:\.(\d+))?$/.exec(String(v).trim());
+    if (!parts) return "—";
+    var whole = parts[1].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return whole + "." + (parts[2] || "").padEnd(2, "0");
+  }
+
   function qty(v, unit) {
     if (v === null || v === undefined || v === "") return "—";
     var n = typeof v === "number" ? v : Number(String(v).replace(/,/g, ""));
@@ -483,6 +491,7 @@
     },
     fmt: {
       money: money,
+      unitPrice: unitPrice,
       qty: qty,
       dateCN: dateCN,
       weekday: weekday,

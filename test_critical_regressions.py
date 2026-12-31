@@ -84,7 +84,7 @@ class CriticalRegressions(Stage3ApiBase):
                 data = self.client.get(job["download_url"], headers=self.admin)
                 rows = list(load_workbook(BytesIO(data.content)).active.values)
                 self.assertEqual(len(rows), 4)
-                self.assertEqual([r[5] for r in rows if r[1] == "当日合计"], ["730.00"])
+                self.assertEqual([r[5] for r in rows if r[1] == "当日合计"], [730])
 
     def test_default_range_follows_effective_date(self):
         self.submit(self.token_a, order_payload("DATE"))

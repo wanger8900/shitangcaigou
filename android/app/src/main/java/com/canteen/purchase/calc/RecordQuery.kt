@@ -191,7 +191,7 @@ object RecordQuery {
     }
 
     private fun parseMoney(raw: String): BigDecimal =
-        runCatching { raw.trim().toBigDecimal() }.getOrNull() ?: BigDecimal.ZERO
+        runCatching { PurchaseCalculator.roundMoney(raw.trim().toBigDecimal()) }.getOrNull() ?: BigDecimal.ZERO
 
     /** 轻量日期格式化，避免在纯逻辑层引入 Compose/Android 资源。 */
     private class DateTimeFormatterCompat(private val pattern: String) {

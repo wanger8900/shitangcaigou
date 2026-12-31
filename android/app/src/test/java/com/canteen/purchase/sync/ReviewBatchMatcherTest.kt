@@ -79,6 +79,14 @@ class ReviewBatchMatcherTest {
     }
 
     @Test
+    fun `void flag alone requires the latest review`() {
+        val before = local(1, 2)
+        val after = item(1, 2, voided = true)
+        assertFalse(ReviewBatchMatcher.unchanged(before, after))
+        assertTrue(ReviewBatchMatcher.unchanged(before.copy(voided = true), after))
+    }
+
+    @Test
     fun `weekly status changed fetches detail`() {
         val locals = mapOf("O-1" to local(3, 7, "confirmed"))
         val items = mapOf("O-1" to item(3, 7, "pending"))

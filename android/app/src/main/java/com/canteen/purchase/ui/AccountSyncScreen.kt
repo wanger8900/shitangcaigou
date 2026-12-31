@@ -19,6 +19,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Card
@@ -120,8 +124,8 @@ fun AccountSyncScreen(
         rememberedSecret = null
     }
     var actionError by remember { mutableStateOf<String?>(null) }
-    var weeklyMessage by remember { mutableStateOf<String?>(null) }
-    var reviewMessage by remember { mutableStateOf<String?>(null) }
+    var weeklyMessage by remember(session?.token) { mutableStateOf<String?>(null) }
+    var reviewMessage by remember(session?.token) { mutableStateOf<String?>(null) }
     var showServiceSettings by remember { mutableStateOf(false) }
     var showMoreActions by remember { mutableStateOf(false) }
     var showSyncHelp by remember { mutableStateOf(false) }
@@ -155,7 +159,7 @@ fun AccountSyncScreen(
     if (current?.role == "purchaser" && subpage.isNotEmpty()) {
         val leave = { subpage = "" }
         androidx.activity.compose.BackHandler(onBack = leave)
-        val weeklyPage = subpage == "本周确认"
+        val weeklyPage = subpage == "所属周确认"
         fun refresh() {
             scope.launch {
                 if (weeklyPage) syncManager.refreshWeeklyStatus() else syncManager.refreshReviewTasks()
@@ -166,9 +170,9 @@ fun AccountSyncScreen(
             LazyColumn(Modifier.fillMaxSize().padding(inset), contentPadding = PaddingValues(14.dp)) {
                 item {
                     if (weeklyPage) {
-                        WeeklyConfirmationCard(weekly, states, orders, current.localOwner, syncing,
+                        WeeklyConfirmationCard(syncManager, weekly, states, orders, current.localOwner, syncing,
                             weeklyMessage, reviewSnapshots, verifiedReviewOrders,
-                            onConfirm = { scope.launch { syncManager.confirmCurrentWeek(); weeklyMessage = syncManager.message.value } },
+                            onConfirm = { shown -> scope.launch { weeklyMessage = syncManager.confirmWeek(shown, current.localOwner) } },
                             onOpenOrder = onOpenOrder, onRefresh = { refresh() })
                     } else {
                         ReviewTasksCard(reviewTasks, syncing, respondingOrders, reviewDrafts, reviewMessage,
@@ -511,7 +515,7 @@ fun AccountSyncScreen(
                 if (current.role == "purchaser") {
                     item {
                         SectionCard(contentPadding = PaddingValues(4.dp)) {
-                            listOf("本周确认","复核与补件").forEach { label ->
+                            listOf("所属周确认", "复核与补件").forEach { label ->
                                 TextButton(onClick = { subpage = label }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
                                     Text(label, modifier = Modifier.weight(1f), color = CanteenPalette.Ink)
                                     Text("›", color = CanteenPalette.InkSecondary)
@@ -736,6 +740,7 @@ private fun SyncSummaryCard(
 
 @Composable
 internal fun WeeklyConfirmationCard(
+    syncManager: SyncManager,
     weekly: WeeklyStatus?,
     states: List<SyncStateEntity>,
     orders: List<OrderEntity>,
@@ -745,12 +750,85 @@ internal fun WeeklyConfirmationCard(
     reviewSnapshots: List<ReviewSnapshot>,
     verifiedReviewOrders: Set<String>,
     effectivePurchasedAtByOrder: Map<String, String> = emptyMap(),
-    onConfirm: () -> Unit,
+    onConfirm: (WeeklyStatus) -> Unit,
     onOpenOrder: (String) -> Unit,
     onRefresh: () -> Unit
 ) {
-    val weekStartForScope = weekly?.weekStart?.takeIf { it.isNotBlank() }
-        ?: TimeUtils.currentBeijingWeekStart()
+    val current = weekly?.weekStart?.takeIf { it.isNotBlank() } ?: TimeUtils.currentBeijingWeekStart()
+    val effective = effectivePurchasedAtByOrder.ifEmpty { effectiveTimeMap(reviewSnapshots) }
+    val weeks = orders.filter { !it.isDraft && it.ownerUsername == owner }.flatMap { order ->
+        listOfNotNull(TimeUtils.beijingWeekStartOf(order.purchasedAt),
+            effective[order.orderNo]?.let { TimeUtils.beijingWeekStartOf(it) })
+    }.filter { it < current }.distinct().sortedDescending()
+    var selected by rememberSaveable(owner, current) { mutableStateOf(current) }
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var reload by remember(owner, selected) { mutableStateOf(0) }
+    var historical by remember(owner, selected) { mutableStateOf<WeeklyStatus?>(null) }
+    var feedback by remember(owner, selected) { mutableStateOf<String?>(null) }
+    var sending by remember(owner, selected) { mutableStateOf(false) }
+    val past = selected != current
+    if (weeks.isNotEmpty() || past) {
+        val outstanding = reviewSnapshots.filter { it.needsReconfirmation }.mapNotNull { it.weekStart }.toSet()
+        Box {
+            OutlinedButton(
+                onClick = { expanded = true }, enabled = !sending,
+                modifier = Modifier.fillMaxWidth().testTag("week_picker")
+            ) {
+                val label = if (past) "$selected 至 ${TimeUtils.beijingWeekEnd(selected)}" else "本周"
+                Text(label + (if (!past && weeks.any { it in outstanding }) " · 历史周需重新确认" else "") + " · 切换周")
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                (listOf(current) + weeks).forEach { date ->
+                    val range = if (date == current) "本周" else "$date 至 ${TimeUtils.beijingWeekEnd(date)}"
+                    DropdownMenuItem(
+                        text = { Text(range + if (date in outstanding) " · 需重新确认" else "") },
+                        onClick = { selected = date; expanded = false },
+                        modifier = Modifier.testTag("week_option_$date")
+                    )
+                }
+            }
+        }
+    }
+    LaunchedEffect(owner, selected, reload) {
+        if (!past) return@LaunchedEffect
+        historical = null
+        val target = selected
+        val data = syncManager.loadHistoricalWeek(target, owner)
+        if (selected == target) {
+            historical = data
+            if (data == null) feedback = "未能获取该周资料，请联网刷新"
+        }
+    }
+    val shown = if (past) historical else weekly
+    WeeklyDetails(shown, states, orders, owner, syncing || sending,
+        if (past) feedback else actionMessage, reviewSnapshots, verifiedReviewOrders, effective,
+        selected, past, onConfirm = {
+            if (shown != null && shown.weekStart == selected && !sending) {
+                if (!past) onConfirm(shown) else {
+                    sending = true
+                    scope.launch {
+                        try {
+                            feedback = syncManager.confirmWeek(shown, owner)
+                            historical = null
+                            reload++
+                        } finally { sending = false }
+                    }
+                }
+            }
+        }, onOpenOrder = onOpenOrder, onRefresh = {
+            if (past) { feedback = null; historical = null; reload++ } else onRefresh()
+        })
+}
+
+@Composable
+private fun WeeklyDetails(
+    weekly: WeeklyStatus?, states: List<SyncStateEntity>, orders: List<OrderEntity>,
+    owner: String, syncing: Boolean, actionMessage: String?, reviewSnapshots: List<ReviewSnapshot>,
+    verifiedReviewOrders: Set<String>, effectivePurchasedAtByOrder: Map<String, String>,
+    weekStartForScope: String, past: Boolean, onConfirm: () -> Unit, onOpenOrder: (String) -> Unit,
+    onRefresh: () -> Unit
+) {
     val localScope = WeeklyPeriod.scope(
         orders, states, owner, weekStartForScope,
         effectivePurchasedAtByOrder.ifEmpty { effectiveTimeMap(reviewSnapshots) }
@@ -785,7 +863,7 @@ internal fun WeeklyConfirmationCard(
     }
     val issueStates = localScope.relevantStates.filter { it.status != SyncStatus.CONFIRMED }
     val firstIssue = issueStates.firstOrNull()
-    SectionCard(title = "本周资料") {
+    SectionCard(title = if (past) "历史周资料" else "本周资料") {
         Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.testTag("weekly_card")
@@ -796,13 +874,14 @@ internal fun WeeklyConfirmationCard(
                 color = CanteenPalette.InkSecondary
             )
             Text(
-                text = "本地所属周采购单 $total 张 · 同周已确认的同步项 ${localScope.relevantStates.count { s -> s.status == SyncStatus.CONFIRMED }} / ${localScope.relevantStates.size} 项（采购单数与同步项数分开统计；旧周未完成项不阻塞本周）",
+                text = "本地所属周采购单 $total 张 · 同周已确认的同步项 ${localScope.relevantStates.count { s -> s.status == SyncStatus.CONFIRMED }} / ${localScope.relevantStates.size} 项（采购单数与同步项数分开统计；其他周未完成项不阻塞所选周）",
                 style = MaterialTheme.typography.bodySmall,
                 color = CanteenPalette.InkSecondary,
                 modifier = Modifier.testTag("weekly_scope_summary")
             )
             Text(
-                text = statusText,
+                text = if (past && waiting) "该周仍有未同步或冲突的资料，请先完成同步"
+                    else if (past) statusText.replace("本周", "该周") else statusText,
                 style = if (confirmedNow) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
                 color = CanteenPalette.Ink,
                 modifier = Modifier.testTag("weekly_status")
@@ -813,7 +892,7 @@ internal fun WeeklyConfirmationCard(
                     enabled = !syncing,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("weekly_invalidated"),
                     shape = RoundedCornerShape(12.dp)
-                ) { Text("原确认已失效 · 点此刷新本周状态") }
+                ) { Text("原确认已失效 · 点此刷新所属周状态") }
             }
             if (waiting && firstIssue != null) {
                 val issueText = buildString {
@@ -864,7 +943,7 @@ internal fun WeeklyConfirmationCard(
                             style = MaterialTheme.typography.labelLarge,
                             color = CanteenPalette.Ink
                         )
-                        val correctedInWeek = relevantSnapshots.filter { it.hasEffectiveCorrection || it.needsReconfirmation }
+                        val correctedInWeek = relevantSnapshots.filter { past || it.hasEffectiveCorrection || it.needsReconfirmation }
                         if (correctedInWeek.isEmpty() && relevantSnapshots.isEmpty()) {
                             Text(
                                 text = "尚未取回本单据审核结果与生效版本，不能确认已核对；请联网刷新后重试。",
@@ -897,7 +976,7 @@ internal fun WeeklyConfirmationCard(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("weekly_review_effective_button"),
                                 shape = RoundedCornerShape(12.dp)
                             ) {
-                                Text("查看更正单最新生效版本（1 步打开）")
+                                Text(if (past) "查看该周单据" else "查看更正单最新生效版本（1 步打开）")
                             }
                         }
                     }
@@ -934,7 +1013,12 @@ internal fun WeeklyConfirmationCard(
                             .testTag("weekly_confirm_button"),
                         shape = RoundedCornerShape(15.dp)
                     ) {
-                        Text(if (needsReconfirmation) "重新确认本周资料" else "确认本周资料")
+                        Text(when {
+                            past && needsReconfirmation -> "重新确认该周资料"
+                            past -> "确认该周资料"
+                            needsReconfirmation -> "重新确认本周资料"
+                            else -> "确认本周资料"
+                        })
                     }
                     OutlinedButton(
                         onClick = onRefresh,

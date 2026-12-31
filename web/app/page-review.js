@@ -17,12 +17,12 @@
     listLoading: false,
     listError: "",
     selected: null,
+    locating: false,
     detail: null,
     detailLoading: false,
     detailError: "",
     pendingPhotos: [],   // [{file, photoId, name}] 本次待上传的备注照片（仅本地预览）
     failedPhotos: [],    // [{file, photoId, name, reason, attempts}] 上传失败待重试
-    lastNoteId: null,    // 本次复核得到的 note_id，供重试备注照片使用
     submitting: false,
     listSeq: 0,
     detailSeq: 0,
@@ -119,7 +119,7 @@
   }
 
   // 按稳定 photo_id 去重：同一照片连续重试或批量失败只保留一条，更新最近原因与尝试次数。
-  function noteFailed(item, reason) {
+  function noteFailed(item, reason, noteId) {
     var idx = -1;
     for (var i = 0; i < S.failedPhotos.length; i++) {
       if (S.failedPhotos[i].photoId === item.photoId) { idx = i; break; }
@@ -133,6 +133,7 @@
         photoId: item.photoId,
         name: item.name,
         reason: reason,
+        noteId: noteId,
         attempts: 1,
       });
     }
@@ -344,7 +345,7 @@
       var prices = (res && res.prices) || [];
       if (!prices.length) {
         box.hidden = false;
-        box.innerHTML = '<div class="rv-recent-empty">近期价格：暂无同品名、同单位的历史记录</div>';
+        box.innerHTML = '<div class="rv-recent-empty">本单之前暂无同品名、同单位的采购记录</div>';
         return;
       }
       var rows = prices.map(function (p) {
@@ -352,13 +353,13 @@
           '<div class="rv-price-row">' +
             "<span>" + esc(p.purchase_date || "") + "</span>" +
             "<span>" + esc(p.merchant || "") + "</span>" +
-            '<span class="num">' + esc(C.fmt.money(p.unit_price)) + " / " + esc(p.unit || res.unit || ln.unit || "") + "</span>" +
+            '<span class="num">' + esc(C.fmt.unitPrice(p.unit_price)) + " / " + esc(p.unit || res.unit || ln.unit || "") + "</span>" +
           "</div>"
         );
       }).join("");
       box.hidden = false;
       box.innerHTML =
-        '<div class="rv-recent-head"><span>近期价格 ' + esc(ln.name || "") +
+        '<div class="rv-recent-head"><span>本单之前的最近 3 次采购 · ' + esc(ln.name || "") +
           (ln.unit ? " · " + esc(ln.unit) : "") +
           (res.spec_verified === true ? "" : "　规格未核实，仅供参考") + "</span>" +
         '<button type="button" class="rv-recent-collapse" aria-label="收起">收起</button></div>' + rows;
@@ -401,11 +402,11 @@
       .map(function (k) { return { key: k, label: groups[k][0].category_label || k, items: groups[k] }; });
   }
 
-  function photoThumb(p, globalIndex) {
+  function photoThumb(p) {
     var label = p.category_label || "照片";
     var ver = p.version && p.version > 1 ? " 第" + p.version + "版" : "";
     return (
-      '<button type="button" class="photo" data-i="' + globalIndex + '" title="' + esc(label + ver) + '">' +
+      '<button type="button" class="photo" title="' + esc(label + ver) + '">' +
       '<img alt="' + esc(label + ver) + '" data-src="' + esc(p.url) + '"></button>'
     );
   }
@@ -418,7 +419,7 @@
     var html = "";
     groups.forEach(function (g) {
       var thumbs = g.items.map(function (p) {
-        return photoThumb(p, photos.indexOf(p));
+        return photoThumb(p);
       }).join("");
       html +=
         '<div class="rv-photo-group"><div class="rv-photo-label">' + esc(g.label) + "</div>" +
@@ -430,18 +431,18 @@
   function renderNotesSection(notes) {
     if (!notes || !notes.length) return "";
     var html = '<div class="rv-notes">';
-    notes.forEach(function (n, ni) {
+    notes.slice().reverse().forEach(function (n) {
       var author = n.author_deleted ? "账号已删除" : (n.author_name || "管理员");
-      var notePhotos = (n.photos || []).map(function (p, pi) {
+      var notePhotos = (n.photos || []).map(function (p) {
         var label = p.category_label || "备注照片";
         return (
-          '<button type="button" class="photo" data-note="' + ni + '" data-i="' + pi + '" title="' + esc(label) + '">' +
+          '<button type="button" class="photo" title="' + esc(label) + '">' +
           '<img alt="' + esc(label) + '" data-src="' + esc(p.url) + '"></button>'
         );
       }).join("");
       html +=
         '<div class="rv-note-item">' +
-          '<div class="rv-note-head"><b>' + esc(author) + "</b><span>" + esc(C.fmt.datetimeCN(n.created_at)) + "</span></div>" +
+          '<div class="rv-note-head"><b>' + esc(author) + " · " + (n.conclusion === "approved" ? "复核通过" : "退回补证") + "</b><span>" + esc(C.fmt.datetimeCN(n.created_at)) + "</span></div>" +
           '<div class="rv-note-text">' + esc(n.text || "") + "</div>" +
           (notePhotos ? '<div class="photos" style="margin-top:8px">' + notePhotos + "</div>" : "") +
         "</div>";
@@ -542,7 +543,7 @@
           "<span>" + esc(ln.name || "—") + "</span>" +
           "<span>" + esc(ln.quantity || "—") + "</span>" +
           "<span>" + esc(ln.unit || "—") + "</span>" +
-          '<span class="num">' + esc(C.fmt.money(ln.unit_price)) + " " + priceBtn + "</span>" +
+          '<span class="num">' + esc(C.fmt.unitPrice(ln.unit_price)) + " " + priceBtn + "</span>" +
           '<span class="num">' + esc(C.fmt.money(ln.amount)) + "</span>" +
           "<span>" + esc(ln.reweigh_text || "—") + "</span>" +
         "</div>"
@@ -642,23 +643,14 @@
     // 凭证照片 / 备注照片大图查看
     Array.prototype.forEach.call(box.querySelectorAll(".photo"), function (btn) {
       btn.addEventListener("click", function () {
-        var noteIdx = btn.getAttribute("data-note");
-        var i = Number(btn.getAttribute("data-i"));
-        if (noteIdx !== null) {
-          var note = (data.notes || [])[Number(noteIdx)];
-          if (note && note.photos) openPhotoLightbox(note.photos, i);
-          return;
-        }
-        if (i < 0) return;
-        openPhotoLightbox(data.photos, i);
+        // 直接打开当前缩略图已绑定的凭证，独立于上传、分组及备注排序。
+        var img = btn.querySelector("img[data-src]");
+        if (!img) return;
+        C.photos.objectUrl(img.getAttribute("data-src"))
+          .then(function (url) { C.ui.lightbox([url], 0); })
+          .catch(function () { C.ui.toast("照片加载失败", "err"); });
       });
     });
-  }
-
-  function openPhotoLightbox(photos, index) {
-    Promise.all((photos || []).map(function (p) { return C.photos.objectUrl(p.url); }))
-      .then(function (urls) { C.ui.lightbox(urls, index); })
-      .catch(function () { C.ui.toast("照片加载失败", "err"); });
   }
 
   function loadDetail(no) {
@@ -666,9 +658,17 @@
     S.detailError = "";
     renderDetailPlaceholder();
     var seq = ++S.detailSeq;
-    C.http.get(API + "/review-orders/" + encodeURIComponent(no), buildFilters())
+    C.http.get(API + "/review-orders/" + encodeURIComponent(no), S.locating ? { locate: true } : buildFilters())
       .then(function (data) {
         if (seq !== S.detailSeq) return;
+        if (S.locating) {
+          S.locating = false;
+          var day = C.fmt.dayKey(data.purchased_at);
+          S.filters = { start_date: day, end_date: day, q: "", abnormal: 0, issue_type: "" };
+          if (el("rv-start")) buildActions(el("top-actions"));
+          renderChips();
+          loadList();
+        }
         S.detail = data;
         S.selected = no;
         S.detailLoading = false;
@@ -682,9 +682,9 @@
       });
   }
 
-  function selectOrder(no, discard) {
+  function selectOrder(no, discard, locate) {
     if (!no || S.submitting) return;
-    if (no === S.selected) {
+    if (no === S.selected && !locate) {
       if (S.detailLoading) return;
       var row = S.list.find(function (it) { return it.order_no === no; });
       if (S.detail && !S.detailError && row &&
@@ -697,7 +697,7 @@
         bodyHTML: "切换将丢弃未提交的备注和未上传的照片。",
         buttons: [
           {text: "继续填写", onClick: function (close) { close(); }},
-          {text: "放弃并切换", kind: "danger", onClick: function (close) { close(); selectOrder(no, true); }}
+          {text: "放弃并切换", kind: "danger", onClick: function (close) { close(); selectOrder(no, true, locate); }}
         ]
       });
       return;
@@ -705,9 +705,9 @@
     S.detail = null;
     S.priceSeq++;
     S.selected = no;
+    S.locating = !!locate;
     S.pendingPhotos = [];
     S.failedPhotos = [];
-    S.lastNoteId = null;
     loadDetail(no);
     renderList(); // 同步选中态
   }
@@ -833,7 +833,6 @@
         note: note,
       });
       var noteId = resp && resp.note_id;
-      S.lastNoteId = noteId || null;
 
       if (S.pendingPhotos.length && noteId) {
         var queue = S.pendingPhotos.slice();
@@ -842,7 +841,7 @@
           try {
             await uploadOne(noteId, item);
           } catch (e) {
-            noteFailed(item, classifyUploadError(e));
+            noteFailed(item, classifyUploadError(e), noteId);
           }
         }
       }
@@ -874,7 +873,7 @@
   }
 
   async function retryPhotos() {
-    if (!S.lastNoteId || !S.failedPhotos.length) { C.ui.toast("暂无待重试照片", "info"); return; }
+    if (!S.failedPhotos.length) { C.ui.toast("暂无待重试照片", "info"); return; }
     if (S.submitting) return;
     S.submitting = true;
     setBusy(true);
@@ -884,13 +883,13 @@
       for (var i = 0; i < queue.length; i++) {
         var item = queue[i];
         try {
-          await uploadOne(S.lastNoteId, item);
+          await uploadOne(item.noteId, item);
         } catch (e) {
-          noteFailed(item, classifyUploadError(e));
+          noteFailed(item, classifyUploadError(e), item.noteId);
           stillFailed.push(item.photoId);
         }
       }
-      S.failedPhotos = S.failedPhotos.filter(function (f) { return stillFailed.indexOf(f.photoId) < 0; });
+      S.failedPhotos = S.failedPhotos.filter(function (f) { return stillFailed.indexOf(f.photoId) >= 0; });
       if (S.failedPhotos.length) {
         C.ui.toast("仍有 " + S.failedPhotos.length + " 张照片未上传，可再次重试", "err");
       } else {
@@ -905,7 +904,7 @@
   }
 
   async function retryOne(photoId) {
-    if (S.submitting || !S.lastNoteId) return;
+    if (S.submitting) return;
     var item = findFailed(photoId);
     if (!item) return;
     S.submitting = true;
@@ -913,10 +912,10 @@
     try {
       var ok = true;
       try {
-        await uploadOne(S.lastNoteId, item);
+        await uploadOne(item.noteId, item);
       } catch (e) {
         ok = false;
-        noteFailed(item, classifyUploadError(e));
+        noteFailed(item, classifyUploadError(e), item.noteId);
       }
       if (ok) {
         S.failedPhotos = S.failedPhotos.filter(function (f) { return f.photoId !== photoId; });
@@ -931,11 +930,10 @@
 
   function cancelDraft() {
     var noteEl = el("rv-note-input");
-    var hasDraft = (noteEl && noteEl.value.trim()) || S.pendingPhotos.length;
+    var hasDraft = (noteEl && noteEl.value.trim()) || S.pendingPhotos.length || S.failedPhotos.length;
     var doClear = function () {
       S.pendingPhotos = [];
       S.failedPhotos = [];
-      S.lastNoteId = null;
       if (noteEl) noteEl.value = "";
       renderPendingPhotos();
       renderFailRow();
@@ -1057,7 +1055,7 @@
   function onShow(params) {
     buildActions(el("top-actions"));
     loadList();
-    if (params && params.order_no) selectOrder(params.order_no);
+    if (params && params.order_no) selectOrder(params.order_no, false, true);
   }
 
   C.page("review", {

@@ -2931,6 +2931,11 @@ class Stage3Service:
         return self._assemble_order(order_detail, confirmation)
 
     # ---------- 周报与核对 ----------
+    def effective_purchase_time(self, order_no: str) -> datetime:
+        detail = self._load_order(order_no)
+        effective = self._effective_order(detail, self._review_events(detail["order_no"]))
+        return self._parse_beijing_dt(effective["purchased_at"])
+
     def effective_date_bounds(self) -> tuple[date, date] | None:
         orders = self.store.query_orders()
         if not orders:

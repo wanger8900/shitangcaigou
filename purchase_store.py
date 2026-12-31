@@ -30,7 +30,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -713,7 +713,10 @@ class PurchaseStore:
                         "ALTER TABLE purchase_order_items ADD COLUMN category VARCHAR(20)"
                     ))
 
-    def submit_order(self, order: Mapping[str, Any]) -> dict[str, Any]:
+    def submit_order(
+        self, order: Mapping[str, Any], *,
+        check_ownership: Callable[[Any, bool], None] | None = None,
+    ) -> dict[str, Any]:
         """提交一张采购单。
 
         同号同内容重试返回原单（server_received_at 不变）；同号不同内容抛出
@@ -726,10 +729,15 @@ class PurchaseStore:
             with self._session_factory() as session:
                 existing = _load_header(session, order_no)
                 if existing is not None:
+                    if check_ownership:
+                        check_ownership(session, False)
                     return _resolve_existing(existing, canonical)
 
                 header = _build_header(canonical)
                 session.add(header)
+                if check_ownership:
+                    session.flush()
+                    check_ownership(session, True)
                 session.commit()
                 return _detail_from_header(header)
         except IntegrityError:
@@ -738,6 +746,8 @@ class PurchaseStore:
                 existing = _load_header(session, order_no)
                 if existing is None:
                     raise
+                if check_ownership:
+                    check_ownership(session, False)
                 return _resolve_existing(existing, canonical)
 
     def get_order(self, order_no: str) -> dict[str, Any] | None:

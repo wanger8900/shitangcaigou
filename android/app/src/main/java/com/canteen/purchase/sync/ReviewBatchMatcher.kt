@@ -11,7 +11,8 @@ object ReviewBatchMatcher {
     data class LocalSnapshot(
         val effectiveVersion: Int,
         val latestEventVersion: Int,
-        val weeklyStatus: String?
+        val weeklyStatus: String?,
+        val voided: Boolean = false
     )
 
     data class BatchItem(
@@ -30,7 +31,7 @@ object ReviewBatchMatcher {
         if (local == null) return false
         return local.effectiveVersion == item.effectiveVersion &&
             local.latestEventVersion == item.latestEventVersion &&
-            local.weeklyStatus == item.weeklyStatus
+            local.weeklyStatus == item.weeklyStatus && local.voided == item.voided
     }
 
     /** 是否需要回退单详情补查：归属不符、本地缺失或版本有变更。 */

@@ -12,6 +12,7 @@ import json
 import re
 import secrets
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -769,14 +770,18 @@ class AuthService:
         return {"ok": True, "message": "已退出登录"}
 
     # ---------- 采购单归属 ----------
-    def claim_order(self, order_no: str, owner_username: str) -> None:
+    def claim_order(
+        self, order_no: str, owner_username: str, *, transaction: Any = None, allow_new: bool = True
+    ) -> None:
         now = _utcnow()
-        with self._session_factory() as session:
+        with (nullcontext(transaction) if transaction is not None else self._session_factory()) as session:
             existing = session.get(OrderOwnership, order_no)
             if existing is not None:
                 if existing.owner_username != owner_username:
                     raise OwnershipError("该采购单已归属其他采购人，不能代写")
                 return
+            if not allow_new:
+                raise OwnershipError("历史采购单归属不明，拒绝写入")
             session.add(
                 OrderOwnership(
                     order_no=order_no,
@@ -784,6 +789,8 @@ class AuthService:
                     created_at=now,
                 )
             )
+            if transaction is not None:
+                return
             try:
                 session.commit()
             except IntegrityError as exc:

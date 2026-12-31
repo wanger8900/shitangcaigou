@@ -366,7 +366,13 @@ fun PendingScreen(
         weeklyValue.status == "received_unconfirmed" -> "待确认"
         else -> "待确认"
     }
-    val weeklyAttention = isPurchaser && weeklyLabel != "已确认"
+    val hasPreviousWeek = orders.any { order ->
+        !order.isDraft && order.ownerUsername == currentUsername &&
+            listOfNotNull(order.purchasedAt, effectiveTimes[order.orderNo]).any { at ->
+                TimeUtils.beijingWeekStartOf(at)?.let { it < TimeUtils.currentBeijingWeekStart() } == true
+            }
+    }
+    val weeklyAttention = isPurchaser && (weeklyLabel != "已确认" || hasPreviousWeek)
 
     AppScaffold(title = "待办", trailing = { if (!isAdmin) Text("${taskModels.size} 项待处理", color = CanteenPalette.InkSecondary, modifier = Modifier.testTag("pending_total_count")) }, bottomBar = bottomBar) { padding ->
         LazyColumn(
@@ -673,13 +679,14 @@ fun PendingScreen(
                 item(key = "pending_weekly") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "本周确认" + (weeklyValue?.weekStart?.let { " · ${pendingMonthDay(it)} 起" } ?: ""),
+                            if (hasPreviousWeek) "所属周确认" else "本周确认",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = CanteenPalette.Ink,
                             modifier = Modifier.testTag("pending_weekly_header")
                         )
                         WeeklyConfirmationCard(
+                            syncManager = syncManager,
                             weekly = weekly,
                             states = states,
                             orders = orders,
@@ -689,12 +696,12 @@ fun PendingScreen(
                             reviewSnapshots = reviewSnapshots,
                             effectivePurchasedAtByOrder = effectiveTimes,
                             verifiedReviewOrders = verifiedReviewOrders,
-                            onConfirm = {
+                            onConfirm = { shown ->
                                 actionError = null
                                 scope.launch {
                                     // 成功/失败反馈统一由 pending_sync_message 展示一次；
                                     // 不向周确认卡片再传同一条消息，避免卡片滚出视口后重复或丢失。
-                                    syncManager.confirmCurrentWeek()
+                                    syncManager.confirmWeek(shown, currentUsername)
                                 }
                             },
                             onOpenOrder = { orderNo -> onOpenOrder(orderNo, null, "view") },
