@@ -232,6 +232,20 @@ class SyncManager(
         _reviewDrafts.value = _reviewDrafts.value - orderNo
     }
 
+    // 切换账号与网络响应发布共用临界区，不能在令牌检查通过后切号再回写。
+    @Synchronized
+    private fun switchSession(next: AccountSession?) {
+        clearReviewState()
+        _message.value = null
+        repository.setActiveSession(next?.localOwner, next?.role)
+        _session.value = next
+    }
+
+    @Synchronized
+    private fun publish(session: AccountSession, update: () -> Unit) {
+        if (_session.value === session) update()
+    }
+
     private fun clearReviewState() {
         _weekly.value = null
         _reviewTasks.value = emptyList()
@@ -322,9 +336,7 @@ class SyncManager(
         withContext(Dispatchers.IO) { appState.ensureLegacyCutoff() }
         // B1：仅“自动登录”偏好开启且会话有效才冷启动恢复；只记住密码不自动回登。
         val stored = withContext(Dispatchers.IO) { sessionStore.load(autoLoginOnly = true)?.let(sessionStore::scoped) }
-        _session.value = stored
-        repository.setActiveSession(stored?.localOwner, stored?.role)
-        clearReviewState()
+        switchSession(stored)
         // R7：按账号+服务恢复“主动暂停”闭锁；重启/网络恢复不得自动重传，需本人继续。
         cancelLatched = stored != null &&
             appState.isSyncPaused(stored.serverUrl, stored.username)
@@ -380,13 +392,13 @@ class SyncManager(
             expiresAt = expiresAt
         ))
         withContext(Dispatchers.IO) {
-            sessionStore.save(session, rememberPassword = rememberPassword, autoLogin = autoLogin, password = password)
+            synchronized(this@SyncManager) {
+                sessionStore.save(session, rememberPassword = rememberPassword, autoLogin = autoLogin, password = password)
+                switchSession(session)
+            }
             appState.ensureLegacyCutoff()
             appState.setSyncPaused(session.serverUrl, session.username, paused = false)
         }
-        _session.value = session
-        repository.setActiveSession(session.localOwner, session.role)
-        clearReviewState()
         refreshQueueSplit()
         cancelLatched = false
         cancelRequested = false
@@ -397,9 +409,7 @@ class SyncManager(
     suspend fun logout() {
         val current = _session.value
         // 先使本地会话失效，立即隐藏已归属资料，并阻止自动续传继续用旧令牌上传。
-        _session.value = null
-        repository.setActiveSession(null, null)
-        clearReviewState()
+        switchSession(null)
         refreshQueueSplit()
         cancelRequested = false
         cancelLatched = false
@@ -420,13 +430,14 @@ class SyncManager(
         withContext(Dispatchers.IO) { sessionStore.clear() }
     }
 
-    private suspend fun clearLocalSession(message: String) {
-        // 401/过期/失效：清会话令牌并关闭自动登录；保留记住的密码材料供手动重登。
-        withContext(Dispatchers.IO) { sessionStore.clearSession() }
-        _session.value = null
-        repository.setActiveSession(null, null)
-        clearReviewState()
-        _message.value = message
+    private suspend fun clearLocalSession(expected: AccountSession, message: String) {
+        withContext(Dispatchers.IO) {
+            publish(expected) {
+                sessionStore.clearSession()
+                switchSession(null)
+                _message.value = message
+            }
+        }
     }
 
     private fun isExpired(session: AccountSession): Boolean = try {
@@ -475,8 +486,7 @@ class SyncManager(
 
     /** 仅仪器测试注入会话：不落盘，用于校验账号已登录后的界面分支。 */
     internal fun setSessionForTest(session: AccountSession?) {
-        _session.value = session
-        repository.setActiveSession(session?.localOwner, session?.role)
+        switchSession(session)
     }
 
     /** 手动同步/重试（含冲突项）；与自动续传共用互斥锁，绝不并发重复上传。 */
@@ -492,7 +502,7 @@ class SyncManager(
             return@withContext msg
         }
         if (isExpired(current)) {
-            clearLocalSession("登录已过期，请重新登录；本地资料未丢失")
+            clearLocalSession(current, "登录已过期，请重新登录；本地资料未丢失")
             return@withContext "登录已过期，请重新登录；本地资料未丢失"
         }
         val outcome = performSync(current, manual = true)
@@ -928,7 +938,7 @@ class SyncManager(
         if (cancelled) {
             message = "已取消 · 还有 $pending 项待传；可点继续同步"
         } else if (authExpired) {
-            clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+            clearLocalSession(session, "登录已失效，请重新登录；未确认资料仍保留在本机")
             message = "登录已失效，请重新登录；未确认资料仍保留在本机"
         } else if (!sessionStillCurrent()) {
             message = "已退出登录"
@@ -1029,9 +1039,9 @@ class SyncManager(
                             { it.orderNo }
                         )
                     )
-                    _reviewTasks.value = tasks
+                    publish(session) { _reviewTasks.value = tasks }
                 }
-                result.code == 401 -> clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                result.code == 401 -> clearLocalSession(session, "登录已失效，请重新登录；未确认资料仍保留在本机")
             }
         } catch (_: Exception) {
             // 复核任务刷新失败不清空本地同步状态；界面可点刷新重试。
@@ -1043,7 +1053,7 @@ class SyncManager(
         val current = _session.value ?: return@withContext "请先登录"
         if (current.role != "purchaser") return@withContext "管理员不能代替采购人回应复核任务"
         if (isExpired(current)) {
-            clearLocalSession("登录已过期，请重新登录；本地资料未丢失")
+            clearLocalSession(current, "登录已过期，请重新登录；本地资料未丢失")
             return@withContext "登录已过期，请重新登录"
         }
         val text = note.trim()
@@ -1071,7 +1081,7 @@ class SyncManager(
                     msg
                 }
                 401 -> {
-                    clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                    clearLocalSession(current, "登录已失效，请重新登录；未确认资料仍保留在本机")
                     "登录已失效，请重新登录"
                 }
                 else -> "回应失败：${result.errorDetail()}"
@@ -1096,7 +1106,7 @@ class SyncManager(
         val current = _session.value ?: return@withContext "请先登录采购人账号后再提交更正申请"
         if (current.role != "purchaser") return@withContext "管理员不能代替采购人提交更正申请"
         if (isExpired(current)) {
-            clearLocalSession("登录已过期，请重新登录；本地资料未丢失")
+            clearLocalSession(current, "登录已过期，请重新登录；本地资料未丢失")
             return@withContext "登录已过期，请重新登录"
         }
         val cleanReason = reason.trim()
@@ -1137,7 +1147,7 @@ class SyncManager(
                     "已提交更正申请，等待管理员复核"
                 }
                 401 -> {
-                    clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                    clearLocalSession(current, "登录已失效，请重新登录；未确认资料仍保留在本机")
                     "登录已失效，请重新登录"
                 }
                 else -> "更正申请未提交：${result.errorDetail()}"
@@ -1160,7 +1170,7 @@ class SyncManager(
         val current = _session.value ?: return@withContext "请先登录采购人账号后再提交采购时间更正申请"
         if (current.role != "purchaser") return@withContext "管理员不能代替采购人提交更正申请"
         if (isExpired(current)) {
-            clearLocalSession("登录已过期，请重新登录；本地资料未丢失")
+            clearLocalSession(current, "登录已过期，请重新登录；本地资料未丢失")
             return@withContext "登录已过期，请重新登录"
         }
         val cleanReason = reason.trim()
@@ -1195,7 +1205,7 @@ class SyncManager(
                     "已提交采购时间更正申请，等待管理员复核；批准前原采购时间保持不变"
                 }
                 401 -> {
-                    clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                    clearLocalSession(current, "登录已失效，请重新登录；未确认资料仍保留在本机")
                     "登录已失效，请重新登录"
                 }
                 else -> "采购时间更正申请未提交：${result.errorDetail()}"
@@ -1237,7 +1247,8 @@ class SyncManager(
                 ReviewBatchMatcher.LocalSnapshot(
                     effectiveVersion = it.effectiveVersion,
                     latestEventVersion = it.latestEventVersion,
-                    weeklyStatus = it.weeklyStatus
+                    weeklyStatus = it.weeklyStatus,
+                    voided = ReviewSnapshot.parse(it)?.voided == true
                 )
             }
             val itemObj = batchMap[orderNo]
@@ -1265,7 +1276,7 @@ class SyncManager(
                 }
             }
         }
-        if (_session.value?.token == session.token) {
+        publish(session) {
             _verifiedReviewOrders.value = verified
             _reviewRefreshFailedOrders.value = failed
         }
@@ -1302,7 +1313,7 @@ class SyncManager(
                         if (!hasMore) cursor = null
                     }
                     result.code == 401 -> {
-                        clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                        clearLocalSession(session, "登录已失效，请重新登录；未确认资料仍保留在本机")
                         unauthorized = true
                         return ReviewBatchBundle(emptyMap(), unauthorized = true)
                     }
@@ -1364,6 +1375,7 @@ class SyncManager(
                     if (existing != null &&
                         latestEventVersion == existing.latestEventVersion &&
                         incomingEffectiveVersion == existing.effectiveVersion &&
+                        ReviewSnapshot.parse(existing)?.voided == obj.optBoolean("voided", false) &&
                         existing.weeklyStatus == obj.optString("weekly_confirmation_status").takeIf { it.isNotBlank() && it != "null" }
                     ) {
                         // 内容版本无变化：仅刷新同步时间，确认已取到最新版。
@@ -1395,7 +1407,7 @@ class SyncManager(
                     failed.remove(orderNo)
                 }
                 result.code == 401 -> {
-                    clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                    clearLocalSession(session, "登录已失效，请重新登录；未确认资料仍保留在本机")
                     return false
                 }
                 else -> {
@@ -1423,25 +1435,47 @@ class SyncManager(
             when {
                 result.code == 200 -> {
                     val obj = result.json()
-                    if (obj != null) _weekly.value = WeeklyStatus.fromJson(obj)
+                    if (obj != null) publish(session) { _weekly.value = WeeklyStatus.fromJson(obj) }
                 }
-                result.code == 401 -> clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                result.code == 401 -> clearLocalSession(session, "登录已失效，请重新登录；未确认资料仍保留在本机")
             }
         } catch (_: Exception) {
             // 周确认状态刷新失败不改变同步状态；保留上次已确认展示，界面会提示联网后重试。
         }
     }
 
-    suspend fun confirmCurrentWeek(): String = withContext(Dispatchers.IO) {
+    /** 历史周状态只返回给请求它的页面，绝不覆盖首页的本周状态。 */
+    suspend fun loadHistoricalWeek(weekStart: String, owner: String): WeeklyStatus? = withContext(Dispatchers.IO) {
+        val current = _session.value ?: return@withContext null
+        if (current.localOwner != owner || current.role != "purchaser" ||
+            !weekStart.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}"))) return@withContext null
+        try {
+            val result = api.getJson(current.serverUrl, current.token,
+                "/api/v1/weekly-confirmations/status?week_start=$weekStart")
+            if (result.code == 401) clearLocalSession(current, "登录已失效，请重新登录")
+            if (result.code != 200 || _session.value !== current) return@withContext null
+            val status = result.json()?.let { WeeklyStatus.fromJson(it) } ?: return@withContext null
+            refreshReviewStatesInternal(current)
+            status.takeIf { it.weekStart == weekStart && _session.value === current }
+        } catch (_: SyncApiException) {
+            null
+        }
+    }
+
+    suspend fun confirmCurrentWeek(): String = confirmWeek(_weekly.value, _session.value?.localOwner)
+
+    suspend fun confirmWeek(shown: WeeklyStatus?, owner: String?): String = withContext(Dispatchers.IO) {
         val current = _session.value ?: return@withContext "请先登录"
         if (current.role != "purchaser") return@withContext "管理员为只读角色，不能确认采购人周资料"
         if (isExpired(current)) {
-            clearLocalSession("登录已过期，请重新登录；本地资料未丢失")
+            clearLocalSession(current, "登录已过期，请重新登录；本地资料未丢失")
             return@withContext "登录已过期，请重新登录"
         }
-        var status = _weekly.value
+        if (current.localOwner != owner) return@withContext "账号已切换，请重新核对"
+        var status = shown
         if (status == null) {
             refreshWeeklyStatusInternal(current)
+            if (_session.value !== current) return@withContext "账号已切换，请重新核对"
             status = _weekly.value
         }
         val weekStart = status?.weekStart
@@ -1483,7 +1517,7 @@ class SyncManager(
             if (status.fingerprint.isBlank() || status.orderNos.toSet() != localOrderNos.toSet() ||
                 _session.value?.token != current.token) {
                 val msg = "本机与服务器周资料不一致，请刷新并核对全部单据后确认"
-                _message.value = msg
+                publish(current) { _message.value = msg }
                 return@withContext msg
             }
             val payload = JSONObject().put("week_start", weekStart)
@@ -1494,12 +1528,16 @@ class SyncManager(
                 "/api/v1/weekly-confirmations",
                 payload
             )
+            if (_session.value !== current) return@withContext "账号已切换，请重新核对"
             when {
                 result.code == 200 -> {
                     val obj = result.json()
                     if (obj != null) {
                         val updated = WeeklyStatus.fromJson(obj)
-                        _weekly.value = updated
+                        if (updated.weekStart != weekStart) return@withContext "确认周不一致，请刷新"
+                        publish(current) {
+                            if (_weekly.value?.weekStart == weekStart) _weekly.value = updated
+                        }
                         val created = obj.optBoolean("created", true)
                         val confirmationType = obj.optString("confirmation_type", "current_week")
                         val confirmedTime = TimeUtils.formatBeijingShort(updated.lastConfirmedAt)
@@ -1515,17 +1553,17 @@ class SyncManager(
                                 if (!confirmedTime.isNullOrBlank()) "已确认本周资料（北京时间 $confirmedTime），已留痕"
                                 else "已确认本周资料，已留痕"
                         }
-                        _message.value = msg
+                        publish(current) { _message.value = msg }
                         msg
                     } else {
                         "确认响应格式不正确"
                     }
                 }
                 result.code == 401 -> {
-                    clearLocalSession("登录已失效，请重新登录；未确认资料仍保留在本机")
+                    clearLocalSession(current, "登录已失效，请重新登录；未确认资料仍保留在本机")
                     "登录已失效，请重新登录"
                 }
-                else -> result.errorDetail().also { _message.value = it }
+                else -> result.errorDetail().also { error -> publish(current) { _message.value = error } }
             }
         } catch (e: SyncApiException) {
             "确认失败：${e.message ?: "网络异常，请重试"}"

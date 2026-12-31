@@ -194,7 +194,7 @@ class PurchaseRepository(
     }
 
     /** 保存草稿：允许字段未填完，同一单号重复保存只更新同一条草稿；登录期间新建草稿归属当前账号。 */
-    suspend fun saveDraft(form: OrderForm): String {
+    suspend fun saveDraft(form: OrderForm, pendingLines: Set<Int> = emptySet()): String {
         requireWritable()
         // 仅仪器测试用来复现“草稿写入失败→可见可重试”的短暂存储故障；正常使用恒为 false。
         if (failNextDraftSaveForTest) {
@@ -205,7 +205,7 @@ class PurchaseRepository(
         val now = System.currentTimeMillis()
         val draftTime = runCatching { TimeUtils.normalizePurchasedAt(form.purchasedAtText, TimeUtils.BEIJING_ZONE) }
             .getOrElse { form.purchasedAtText.trim() }
-        val lineEntities = OrderValidation.editableLines(form.lines).map { line ->
+        val inputLines = form.lines.map { line ->
             val subtotal = try {
                 val qty = PurchaseCalculator.parseDecimal(line.qty, "数量")
                 val price = PurchaseCalculator.parseNonNegative(line.price, "单价")
@@ -237,6 +237,14 @@ class PurchaseRepository(
                 }
             }
             val owner = existing?.ownerUsername ?: createOwnerForNewRecord()
+            val reserved = dao.getPhotosForOrderOnce(form.orderNo).mapNotNull { it.lineNo }.toSet() + pendingLines
+            // 草稿的空白带图行也占用原行号，重新打开时不可将其分配给新商品。
+            val lineEntities = inputLines.filter {
+                it.lineNo in reserved || it.name.isNotBlank() || it.qty.isNotBlank() || it.price.isNotBlank()
+            }
+            if (!lineEntities.map { it.lineNo }.containsAll(reserved)) {
+                throw PurchaseValidationException("已有照片的物品不能直接删除，请保留原商品")
+            }
             val draftEntity = OrderEntity(
                 orderNo = form.orderNo,
                 purchaser = form.purchaser.trim(),
@@ -259,6 +267,13 @@ class PurchaseRepository(
             if (lineEntities.isNotEmpty()) dao.insertLines(lineEntities)
         }
         return form.orderNo
+    }
+
+    /** 照片失败时仍是可编辑草稿，不产生正式单或订单上传任务。 */
+    suspend fun finalizeDraft(form: OrderForm, pendingLines: Set<Int>, savePhotos: suspend () -> Unit): String {
+        saveDraft(form, pendingLines)
+        savePhotos()
+        return saveOrder(form)
     }
 
     /**
@@ -293,7 +308,11 @@ class PurchaseRepository(
                 if (!isVisible(existing, active)) {
                     throw PurchaseValidationException("当前账号无权查看或修改该采购单")
                 }
-                // 幂等：双击/重复提交复用既有正式单，不新增第二单。
+                // 双击复用同一单。内容变化时不把旧单当作本次保存成功。
+                if (existing.paid.toBigDecimalOrNull()?.let { PurchaseCalculator.roundMoney(it) } != computed.paid.toBigDecimal() ||
+                    existing.merchant != form.merchant.trim() || dao.getLines(form.orderNo) != lineEntities) {
+                    throw PurchaseValidationException("该单已正式保存，本次修改未写入，请核对原单")
+                }
                 ownerForQueue = existing.ownerUsername
                 return@withTransaction existing.orderNo
             }
@@ -304,6 +323,10 @@ class PurchaseRepository(
             val owner = existing?.ownerUsername ?: createOwnerForNewRecord()
             ownerForQueue = owner
             newlyQueued = CommitPlan.shouldQueue(owner)
+            val validLines = lineEntities.map { it.lineNo }.toSet()
+            if (dao.getPhotosForOrderOnce(form.orderNo).any { it.lineNo != null && it.lineNo !in validLines }) {
+                throw PurchaseValidationException("已有照片的物品不能留空，请补全原商品")
+            }
             val formalEntity = OrderEntity(
                 orderNo = form.orderNo,
                 purchaser = form.purchaser.trim(),
@@ -311,7 +334,7 @@ class PurchaseRepository(
                 purchasedAt = purchasedAt,
                 paymentMethod = form.paymentMethod.trim(),
                 receiptStatus = form.receiptStatus.trim(),
-                paid = form.paid.trim(),
+                paid = computed.paid,
                 refund = form.refund.trim().ifBlank { "0" },
                 reimbursed = form.reimbursed.trim().ifBlank { "0" },
                 differenceReason = form.differenceReason.trim(),

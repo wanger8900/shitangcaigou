@@ -1021,9 +1021,12 @@ def create_app(
                             result="failure", detail="新版本新单缺少商家",
                         )
                         raise HTTPException(status_code=422, detail="请填写商家")
-                detail = store.submit_order(payload.model_dump())
-                if ctx is not None and auth is not None:
-                    auth.claim_order(order_no, ctx.username)
+
+                def check_ownership(session, created):
+                    if ctx is not None and auth is not None:
+                        auth.claim_order(order_no, ctx.username, transaction=session, allow_new=created)
+
+                detail = store.submit_order(payload.model_dump(), check_ownership=check_ownership)
                 if stage3 is not None:
                     try:
                         state = stage3.review_state(order_no)

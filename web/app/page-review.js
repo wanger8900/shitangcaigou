@@ -22,7 +22,6 @@
     detailError: "",
     pendingPhotos: [],   // [{file, photoId, name}] 本次待上传的备注照片（仅本地预览）
     failedPhotos: [],    // [{file, photoId, name, reason, attempts}] 上传失败待重试
-    lastNoteId: null,    // 本次复核得到的 note_id，供重试备注照片使用
     submitting: false,
     listSeq: 0,
     detailSeq: 0,
@@ -119,7 +118,7 @@
   }
 
   // 按稳定 photo_id 去重：同一照片连续重试或批量失败只保留一条，更新最近原因与尝试次数。
-  function noteFailed(item, reason) {
+  function noteFailed(item, reason, noteId) {
     var idx = -1;
     for (var i = 0; i < S.failedPhotos.length; i++) {
       if (S.failedPhotos[i].photoId === item.photoId) { idx = i; break; }
@@ -133,6 +132,7 @@
         photoId: item.photoId,
         name: item.name,
         reason: reason,
+        noteId: noteId,
         attempts: 1,
       });
     }
@@ -430,7 +430,8 @@
   function renderNotesSection(notes) {
     if (!notes || !notes.length) return "";
     var html = '<div class="rv-notes">';
-    notes.forEach(function (n, ni) {
+    notes.slice().reverse().forEach(function (n, index) {
+      var ni = notes.length - 1 - index;
       var author = n.author_deleted ? "账号已删除" : (n.author_name || "管理员");
       var notePhotos = (n.photos || []).map(function (p, pi) {
         var label = p.category_label || "备注照片";
@@ -441,7 +442,7 @@
       }).join("");
       html +=
         '<div class="rv-note-item">' +
-          '<div class="rv-note-head"><b>' + esc(author) + "</b><span>" + esc(C.fmt.datetimeCN(n.created_at)) + "</span></div>" +
+          '<div class="rv-note-head"><b>' + esc(author) + " · " + (n.conclusion === "approved" ? "复核通过" : "退回补证") + "</b><span>" + esc(C.fmt.datetimeCN(n.created_at)) + "</span></div>" +
           '<div class="rv-note-text">' + esc(n.text || "") + "</div>" +
           (notePhotos ? '<div class="photos" style="margin-top:8px">' + notePhotos + "</div>" : "") +
         "</div>";
@@ -707,7 +708,6 @@
     S.selected = no;
     S.pendingPhotos = [];
     S.failedPhotos = [];
-    S.lastNoteId = null;
     loadDetail(no);
     renderList(); // 同步选中态
   }
@@ -833,7 +833,6 @@
         note: note,
       });
       var noteId = resp && resp.note_id;
-      S.lastNoteId = noteId || null;
 
       if (S.pendingPhotos.length && noteId) {
         var queue = S.pendingPhotos.slice();
@@ -842,7 +841,7 @@
           try {
             await uploadOne(noteId, item);
           } catch (e) {
-            noteFailed(item, classifyUploadError(e));
+            noteFailed(item, classifyUploadError(e), noteId);
           }
         }
       }
@@ -874,7 +873,7 @@
   }
 
   async function retryPhotos() {
-    if (!S.lastNoteId || !S.failedPhotos.length) { C.ui.toast("暂无待重试照片", "info"); return; }
+    if (!S.failedPhotos.length) { C.ui.toast("暂无待重试照片", "info"); return; }
     if (S.submitting) return;
     S.submitting = true;
     setBusy(true);
@@ -884,13 +883,13 @@
       for (var i = 0; i < queue.length; i++) {
         var item = queue[i];
         try {
-          await uploadOne(S.lastNoteId, item);
+          await uploadOne(item.noteId, item);
         } catch (e) {
-          noteFailed(item, classifyUploadError(e));
+          noteFailed(item, classifyUploadError(e), item.noteId);
           stillFailed.push(item.photoId);
         }
       }
-      S.failedPhotos = S.failedPhotos.filter(function (f) { return stillFailed.indexOf(f.photoId) < 0; });
+      S.failedPhotos = S.failedPhotos.filter(function (f) { return stillFailed.indexOf(f.photoId) >= 0; });
       if (S.failedPhotos.length) {
         C.ui.toast("仍有 " + S.failedPhotos.length + " 张照片未上传，可再次重试", "err");
       } else {
@@ -905,7 +904,7 @@
   }
 
   async function retryOne(photoId) {
-    if (S.submitting || !S.lastNoteId) return;
+    if (S.submitting) return;
     var item = findFailed(photoId);
     if (!item) return;
     S.submitting = true;
@@ -913,10 +912,10 @@
     try {
       var ok = true;
       try {
-        await uploadOne(S.lastNoteId, item);
+        await uploadOne(item.noteId, item);
       } catch (e) {
         ok = false;
-        noteFailed(item, classifyUploadError(e));
+        noteFailed(item, classifyUploadError(e), item.noteId);
       }
       if (ok) {
         S.failedPhotos = S.failedPhotos.filter(function (f) { return f.photoId !== photoId; });
@@ -931,11 +930,10 @@
 
   function cancelDraft() {
     var noteEl = el("rv-note-input");
-    var hasDraft = (noteEl && noteEl.value.trim()) || S.pendingPhotos.length;
+    var hasDraft = (noteEl && noteEl.value.trim()) || S.pendingPhotos.length || S.failedPhotos.length;
     var doClear = function () {
       S.pendingPhotos = [];
       S.failedPhotos = [];
-      S.lastNoteId = null;
       if (noteEl) noteEl.value = "";
       renderPendingPhotos();
       renderFailRow();

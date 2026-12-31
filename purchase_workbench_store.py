@@ -234,7 +234,7 @@ class WorkbenchStore:
             "uploaded_by": row.uploaded_by,
         }
 
-    def upsert_note(
+    def append_note(
         self,
         order_no: str,
         conclusion: str,
@@ -252,30 +252,20 @@ class WorkbenchStore:
             raise WorkbenchValidationError("备注不能超过 2000 字")
         now = _utcnow()
         with (nullcontext(transaction) if transaction is not None else self._session_factory()) as session:
-            row = session.scalars(
-                select(AdminReviewNote).where(AdminReviewNote.order_no == order_no)
-            ).one_or_none()
-            if row is None:
-                note_id = "NOTE-" + secrets.token_urlsafe(16)
-                row = AdminReviewNote(
-                    note_id=note_id,
-                    order_no=order_no,
-                    conclusion=conclusion,
-                    actor_username=actor_username,
-                    actor_display_name=actor_display_name,
-                    role=role,
-                    text=clean_text,
-                    created_at=now,
-                    updated_at=now,
-                )
-                session.add(row)
-            else:
-                row.conclusion = conclusion
-                row.actor_username = actor_username
-                row.actor_display_name = actor_display_name
-                row.role = role
-                row.text = clean_text
-                row.updated_at = now
+            # 每次结论独立留痕，已上传和待重试的照片都只归属原记录。
+            note_id = "NOTE-" + secrets.token_urlsafe(16)
+            row = AdminReviewNote(
+                note_id=note_id,
+                order_no=order_no,
+                conclusion=conclusion,
+                actor_username=actor_username,
+                actor_display_name=actor_display_name,
+                role=role,
+                text=clean_text,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
             if transaction is not None:
                 return {"note_id": row.note_id}
             session.commit()

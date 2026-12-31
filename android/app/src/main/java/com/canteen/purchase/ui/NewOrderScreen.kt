@@ -109,6 +109,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 import java.math.BigDecimal
@@ -407,6 +408,10 @@ fun NewOrderScreen(
                     )
                 }
             }
+            // 兼容旧草稿中明细已经被过滤、照片仍在的行。
+            val occupied = repository.observePhotos(initialLoadNo).first().mapNotNull { it.lineNo }.toSet()
+            val missing = occupied - lines.map { it.lineNo }.toSet()
+            lines = (lines + missing.map { LineForm(lineNo = it, unit = preferredUnit(commonData)) }).sortedBy { it.lineNo }
             legacyOriginalUnits = lines.mapNotNull { line ->
                 val unit = line.unit.trim()
                 if (PurchaseCalculator.isLegacyOnlyUnit(unit)) line.lineNo to unit else null
@@ -797,8 +802,10 @@ fun NewOrderScreen(
         autoAppliedByLine = next
     }
 
+    fun occupiedLines() = (photos.mapNotNull { it.lineNo } + pendingPhotos.mapNotNull { it.request.lineNo }).toSet()
+
     fun addLine() {
-        val nextNo = (lines.maxOfOrNull { it.lineNo } ?: 0) + 1
+        val nextNo = ((lines.map { it.lineNo } + occupiedLines()).maxOrNull() ?: 0) + 1
         val normalUnit = preferredUnit(commonData).let { if (PurchaseCalculator.isLegacyOnlyUnit(it)) "斤" else it }
         savedHint = null
         errors = emptyList()
@@ -941,7 +948,17 @@ fun NewOrderScreen(
             val temp = item.temp
             val uri = item.uri
             when {
-                temp != null -> repository.savePhotoFromCapture(item.request, temp)
+                temp != null -> {
+                    // 成品生成会消耗源文件，只有写入成功才丢弃待重试的原始临时文件。
+                    val copy = File.createTempFile("pending_", ".jpg", temp.parentFile)
+                    try {
+                        temp.copyTo(copy, overwrite = true)
+                        repository.savePhotoFromCapture(item.request, copy)
+                        temp.delete()
+                    } finally {
+                        copy.delete()
+                    }
+                }
                 uri != null -> repository.savePhotoFromGallery(item.request, uri)
             }
             pendingPhotos.remove(item)
@@ -971,7 +988,7 @@ fun NewOrderScreen(
             val targetOrderNo = fixedOrderNo
             scope.launch {
                 try {
-                    repository.saveDraft(currentForm)
+                    repository.saveDraft(currentForm, occupiedLines())
                     flushPendingPhotos()
                     saving = false
                     draftStatus = "草稿已保存"
@@ -998,7 +1015,10 @@ fun NewOrderScreen(
         val merchantIndex = itemsIndex + 1
         val paymentIndex = merchantIndex
         val form = buildForm()
-        val issue = findPreSaveIssue(form, legacyAllowedLines, customUnitErrors)
+        val blankWithPhoto = lines.firstOrNull { it.lineNo in occupiedLines() && OrderValidation.isBlankLine(it) }
+        val issue = if (blankWithPhoto != null) {
+            PreSaveIssue("line", blankWithPhoto.lineNo, "name", "第 ${blankWithPhoto.lineNo} 件已有照片，请补全原商品。新增商品请点“添加一件”。")
+        } else findPreSaveIssue(form, legacyAllowedLines, customUnitErrors)
         if (issue != null) {
             errors = listOf(issue.message)
             when (issue.kind) {
@@ -1043,9 +1063,9 @@ fun NewOrderScreen(
         val targetOrderNo = fixedOrderNo
         scope.launch {
             try {
-                val orderNo = repository.saveOrder(form)
-                flushPendingPhotos()
-                val paidForSummary = PurchaseCalculator.formatMoney(parsePaid(form.paid) ?: BigDecimal.ZERO)
+                val orderNo = if (pendingPhotos.isEmpty()) repository.saveOrder(form)
+                    else repository.finalizeDraft(form, occupiedLines()) { flushPendingPhotos() }
+                val paidForSummary = OrderValidation.computeOrder(form).paid
                 lastSavedSummary = "${form.merchant.trim().ifBlank { "未指定商家" }} · $paidForSummary 元 · 已存本机 · 待同步"
                 summaryRefreshTick += 1
                 runCatching {
@@ -1306,7 +1326,8 @@ fun NewOrderScreen(
                                         PriceHistory.priceChangeReminder(exactSuggestionByLine[line.lineNo], line.price, line.unit)
                                     } else null,
                                     contextReview = contextReviewLineNo == line.lineNo,
-                                    removeBlockedHint = photoDeleteBlockedLineNo == line.lineNo,
+                                    removeBlockedHint = photoDeleteBlockedLineNo == line.lineNo ||
+                                        (OrderValidation.isBlankLine(line) && line.lineNo in occupiedLines()),
                                     changed = { freezeTime(); savedHint = null },
                                     onUpdate = { updated -> updateLine(line.lineNo) { updated } },
                                     onApplyLastPrice = { suggestion -> applyLastPrice(line.lineNo, suggestion) },
@@ -2253,7 +2274,8 @@ private fun LineEditorCard(
             }
             if (removeBlockedHint) {
                 Text(
-                    "物品 ${line.lineNo}：该物品已有已保存或待确认照片，为避免丢图或错挂不能直接删除；请先确认保存、放弃修改，或保留该物品并修改。",
+                    if (OrderValidation.isBlankLine(line)) "第 ${line.lineNo} 件已有照片，请补全原商品。新增商品请点“添加一件”。"
+                    else "物品 ${line.lineNo}：该物品已有已保存或待确认照片，为避免丢图或错挂不能直接删除；请先确认保存、放弃修改，或保留该物品并修改。",
                     color = CanteenPalette.Warning,
                     fontSize = 13.sp,
                     modifier = Modifier.testTag("remove_line_blocked_${line.lineNo}")

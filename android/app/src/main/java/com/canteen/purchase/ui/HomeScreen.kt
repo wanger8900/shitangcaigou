@@ -88,7 +88,7 @@ fun HomeScreen(
     )
     val needReconfirmation = weekly?.needsReconfirmation == true || weekly?.status == "needs_reconfirmation"
     val correctedOrders = reviewSnapshots.values.filter { it.needsReconfirmation || it.hasEffectiveCorrection }
-    val savedOrders = summaries.filter { !it.order.isDraft }
+    val savedOrders = summaries.filter { !it.order.isDraft && reviewSnapshots[it.order.orderNo]?.voided != true }
     val drafts = summaries.filter { it.order.isDraft }
     val pendingOrders = savedOrders.count { summary ->
         summary.lines.any { summary.latestByLineNo[it.lineNo] == null }
@@ -475,7 +475,7 @@ private fun RecentOrderCard(
 
 private fun String.parseMoney(): BigDecimal? =
     try {
-        if (isBlank()) null else BigDecimal(this)
+        if (isBlank()) null else BigDecimal(this).setScale(2, RoundingMode.HALF_UP)
     } catch (_: Exception) {
         null
     }

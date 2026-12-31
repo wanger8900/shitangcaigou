@@ -547,7 +547,7 @@ def register_workbench(app: FastAPI) -> None:
 
         def save_note(session):
             # 结论与备注同事务提交，照片仍使用稳定的 note_id。
-            note.update(wb.upsert_note(
+            note.update(wb.append_note(
                 order_no, conclusion, note_text, actor_username=ctx.username,
                 actor_display_name=ctx.display_name, role=ctx.role, transaction=session,
             ))

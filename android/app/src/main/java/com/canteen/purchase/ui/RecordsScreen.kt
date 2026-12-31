@@ -305,10 +305,10 @@ fun RecordsScreen(
     val merchantOptions = summaries.map { it.order.merchant.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
     val todayPaid = formalSummaries.filter {
         TimeUtils.dateKey(effectivePurchasedAt(it.order, reviews[it.order.orderNo]), TimeUtils.BEIJING_ZONE) == todayKey
-    }.mapNotNull { parseAmount(it.order.paid) }.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
+    }.mapNotNull { parseAmount(it.order.paid)?.let(PurchaseCalculator::roundMoney) }.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
     val monthPaid = formalSummaries.filter {
         TimeUtils.dateKey(effectivePurchasedAt(it.order, reviews[it.order.orderNo]), TimeUtils.BEIJING_ZONE).startsWith(monthKey)
-    }.mapNotNull { parseAmount(it.order.paid) }.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
+    }.mapNotNull { parseAmount(it.order.paid)?.let(PurchaseCalculator::roundMoney) }.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
 
     val validDate = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     val filtered = summaries.filter { summary ->
@@ -441,7 +441,7 @@ fun RecordsScreen(
         }
         val paid = daySummaries.filter {
             !it.order.isDraft && !EffectiveValues.isVoided(reviews[it.order.orderNo])
-        }.mapNotNull { parseAmount(it.order.paid) }.fold(BigDecimal.ZERO) { acc, value -> acc.add(value) }
+        }.mapNotNull { parseAmount(it.order.paid)?.let(PurchaseCalculator::roundMoney) }.fold(BigDecimal.ZERO) { acc, value -> acc.add(value) }
         RecordDayGroup(
             dateKey = dateKey,
             items = visibleItems,
@@ -663,7 +663,7 @@ fun RecordsScreen(
                     val weekPaid = formalSummaries.filter {
                         val day = TimeUtils.dateKey(effectivePurchasedAt(it.order, reviews[it.order.orderNo]), TimeUtils.BEIJING_ZONE)
                         day >= nav.weekStart && day <= java.time.LocalDate.parse(nav.weekStart).plusDays(6).toString()
-                    }.mapNotNull { parseAmount(it.order.paid) }.fold(BigDecimal.ZERO, BigDecimal::add)
+                    }.mapNotNull { parseAmount(it.order.paid)?.let(PurchaseCalculator::roundMoney) }.fold(BigDecimal.ZERO, BigDecimal::add)
                     Surface(shape = RoundedCornerShape(16.dp), color = CanteenPalette.PrimarySoft) {
                         Row(Modifier.fillMaxWidth().padding(16.dp)) {
                             listOf("本周实付" to weekPaid, "本月实付" to monthPaid).forEach { (caption, amount) ->
