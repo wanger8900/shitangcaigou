@@ -64,7 +64,7 @@
   }
 
   function fmtUnitPrice(item) {
-    var p = C.fmt.money(item.unit_price);
+    var p = C.fmt.unitPrice(item.unit_price);
     if (p === "—") return "—";
     var unit = item.price_unit || "";
     return "¥" + p + (unit ? "/" + unit : "");

@@ -413,11 +413,20 @@ def register_workbench(app: FastAPI) -> None:
             })
         return {"items": items, "total": len(items)}
 
+    def _order_time(request: Request, order_no: str) -> datetime:
+        try:
+            return _stage3(request).effective_purchase_time(order_no)
+        except Stage3NotFoundError as exc:
+            raise HTTPException(status_code=404, detail="采购单不存在") from exc
+        except Stage3ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     # ---------- 3.2 单据详情 ----------
     @app.get("/api/v1/admin/workbench/review-orders/{order_no}", tags=["workbench"])
     def review_order_detail(
         request: Request,
         order_no: str,
+        locate: bool = Query(default=False),
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         q: str | None = Query(default=None),
@@ -426,6 +435,10 @@ def register_workbench(app: FastAPI) -> None:
         issue_type: str | None = Query(default=None),
     ) -> Any:
         _require_admin(request)
+        if locate:
+            # 从账目或账号活动按单号直达，前后单和左侧列表统一定位到生效日期。
+            start_date = end_date = _order_time(request, order_no).date().isoformat()
+            q = abnormal = abnormal_only = issue_type = None
         abnormal_flag = abnormal == "1" or abnormal_only == "true" or abnormal_only == "1"
         entries = _filtered_entries(
             request,
@@ -732,15 +745,11 @@ def register_workbench(app: FastAPI) -> None:
         target_name = _norm_name(name)
         if not target_name:
             raise HTTPException(status_code=422, detail="name 不能为空")
-        today = datetime.now(BEIJING_TZ).date()
-        # 近期价格仅回看近 12 个月；避免对全量历史做周确认矩阵扫描。
-        lookback_start = today - timedelta(days=365)
-        report = _stage3(request).build_report(lookback_start, date(today.year, today.month, today.day))
+        # 查历史单时从该单生效时刻往前看，不能以今天为锚点。
+        target_time = _order_time(request, exclude_order_no) if exclude_order_no else datetime.now(BEIJING_TZ)
+        end = target_time.date()
+        report = _stage3(request).build_report(end - timedelta(days=365), end)
         entries = report.get("orders") or []
-        target_entry = next(
-            (e for e in entries if e["order_no"] == exclude_order_no), None
-        ) if exclude_order_no else None
-        target_time = (target_entry or {}).get("purchased_at")
 
         rows: list[dict[str, Any]] = []
         for entry in entries:
@@ -748,8 +757,8 @@ def register_workbench(app: FastAPI) -> None:
                 continue
             if exclude_order_no and entry["order_no"] == exclude_order_no:
                 continue
-            # 排除当前单之后采购的记录；同秒以单号兜底。
-            if target_time and (entry.get("purchased_at") or "") >= target_time:
+            purchased_at = datetime.fromisoformat(entry["purchased_at"].replace("Z", "+00:00"))
+            if purchased_at >= target_time:
                 continue
             effective = entry.get("effective_order") or entry.get("order_detail") or {}
             for item in effective.get("items", []):
@@ -761,11 +770,11 @@ def register_workbench(app: FastAPI) -> None:
                     "order_no": entry["order_no"],
                     "purchase_date": entry.get("purchase_date_beijing") or "",
                     "merchant": entry.get("merchant") or "",
-                    "unit_price": _money2(item.get("price", "")),
+                    "unit_price": str(item["price"]),
                     "quantity": str(item.get("qty", "")),
                     "amount": _money2(item.get("subtotal", "")),
                     "spec_verified": False,
-                    "_purchased_at": entry.get("purchased_at") or "",
+                    "_purchased_at": purchased_at,
                 })
         rows.sort(key=lambda r: (r["_purchased_at"], r["order_no"]), reverse=True)
         rows = rows[:limit]
@@ -906,14 +915,14 @@ def register_workbench(app: FastAPI) -> None:
             # 整单实付只在该单首行落一次，后续明细行留空（契约：实付不按明细重复）。
             first_item = True
             for item in effective.get("items", []):
-                paid_cell = _entry_amount(entry) if first_item else ""
+                paid_cell = Decimal(_entry_amount(entry)) if first_item else None
                 first_item = False
                 row = [
                     day_text,
                     item.get("name", ""),
-                    item.get("price", ""),
-                    item.get("qty", ""),
-                    item.get("subtotal", ""),
+                    Decimal(str(item["price"])),
+                    Decimal(str(item["qty"])),
+                    Decimal(str(item["subtotal"])),
                     paid_cell,
                 ]
                 if kind == "detail":
@@ -925,7 +934,11 @@ def register_workbench(app: FastAPI) -> None:
         for row in rows:
             ws.append(row)
         for day_text, total in sorted(daily.items()):
-            ws.append([day_text, "当日合计", "", "", "", f"{total:.2f}"])
+            ws.append([day_text, "当日合计", None, None, None, total])
+        for price, quantity, subtotal, paid in ws.iter_rows(min_row=2, min_col=3, max_col=6):
+            price.number_format = "0.00#############"
+            quantity.number_format = "General"
+            subtotal.number_format = paid.number_format = "0.00"
         for idx, header in enumerate(headers, start=1):
             ws.column_dimensions[get_column_letter(idx)].width = 16 if idx != 2 else 22
         buffer = io.BytesIO()

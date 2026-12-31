@@ -17,6 +17,7 @@
     listLoading: false,
     listError: "",
     selected: null,
+    locating: false,
     detail: null,
     detailLoading: false,
     detailError: "",
@@ -344,7 +345,7 @@
       var prices = (res && res.prices) || [];
       if (!prices.length) {
         box.hidden = false;
-        box.innerHTML = '<div class="rv-recent-empty">近期价格：暂无同品名、同单位的历史记录</div>';
+        box.innerHTML = '<div class="rv-recent-empty">本单之前暂无同品名、同单位的采购记录</div>';
         return;
       }
       var rows = prices.map(function (p) {
@@ -352,13 +353,13 @@
           '<div class="rv-price-row">' +
             "<span>" + esc(p.purchase_date || "") + "</span>" +
             "<span>" + esc(p.merchant || "") + "</span>" +
-            '<span class="num">' + esc(C.fmt.money(p.unit_price)) + " / " + esc(p.unit || res.unit || ln.unit || "") + "</span>" +
+            '<span class="num">' + esc(C.fmt.unitPrice(p.unit_price)) + " / " + esc(p.unit || res.unit || ln.unit || "") + "</span>" +
           "</div>"
         );
       }).join("");
       box.hidden = false;
       box.innerHTML =
-        '<div class="rv-recent-head"><span>近期价格 ' + esc(ln.name || "") +
+        '<div class="rv-recent-head"><span>本单之前的最近 3 次采购 · ' + esc(ln.name || "") +
           (ln.unit ? " · " + esc(ln.unit) : "") +
           (res.spec_verified === true ? "" : "　规格未核实，仅供参考") + "</span>" +
         '<button type="button" class="rv-recent-collapse" aria-label="收起">收起</button></div>' + rows;
@@ -401,11 +402,11 @@
       .map(function (k) { return { key: k, label: groups[k][0].category_label || k, items: groups[k] }; });
   }
 
-  function photoThumb(p, globalIndex) {
+  function photoThumb(p) {
     var label = p.category_label || "照片";
     var ver = p.version && p.version > 1 ? " 第" + p.version + "版" : "";
     return (
-      '<button type="button" class="photo" data-i="' + globalIndex + '" title="' + esc(label + ver) + '">' +
+      '<button type="button" class="photo" title="' + esc(label + ver) + '">' +
       '<img alt="' + esc(label + ver) + '" data-src="' + esc(p.url) + '"></button>'
     );
   }
@@ -418,7 +419,7 @@
     var html = "";
     groups.forEach(function (g) {
       var thumbs = g.items.map(function (p) {
-        return photoThumb(p, photos.indexOf(p));
+        return photoThumb(p);
       }).join("");
       html +=
         '<div class="rv-photo-group"><div class="rv-photo-label">' + esc(g.label) + "</div>" +
@@ -430,13 +431,12 @@
   function renderNotesSection(notes) {
     if (!notes || !notes.length) return "";
     var html = '<div class="rv-notes">';
-    notes.slice().reverse().forEach(function (n, index) {
-      var ni = notes.length - 1 - index;
+    notes.slice().reverse().forEach(function (n) {
       var author = n.author_deleted ? "账号已删除" : (n.author_name || "管理员");
-      var notePhotos = (n.photos || []).map(function (p, pi) {
+      var notePhotos = (n.photos || []).map(function (p) {
         var label = p.category_label || "备注照片";
         return (
-          '<button type="button" class="photo" data-note="' + ni + '" data-i="' + pi + '" title="' + esc(label) + '">' +
+          '<button type="button" class="photo" title="' + esc(label) + '">' +
           '<img alt="' + esc(label) + '" data-src="' + esc(p.url) + '"></button>'
         );
       }).join("");
@@ -543,7 +543,7 @@
           "<span>" + esc(ln.name || "—") + "</span>" +
           "<span>" + esc(ln.quantity || "—") + "</span>" +
           "<span>" + esc(ln.unit || "—") + "</span>" +
-          '<span class="num">' + esc(C.fmt.money(ln.unit_price)) + " " + priceBtn + "</span>" +
+          '<span class="num">' + esc(C.fmt.unitPrice(ln.unit_price)) + " " + priceBtn + "</span>" +
           '<span class="num">' + esc(C.fmt.money(ln.amount)) + "</span>" +
           "<span>" + esc(ln.reweigh_text || "—") + "</span>" +
         "</div>"
@@ -643,23 +643,14 @@
     // 凭证照片 / 备注照片大图查看
     Array.prototype.forEach.call(box.querySelectorAll(".photo"), function (btn) {
       btn.addEventListener("click", function () {
-        var noteIdx = btn.getAttribute("data-note");
-        var i = Number(btn.getAttribute("data-i"));
-        if (noteIdx !== null) {
-          var note = (data.notes || [])[Number(noteIdx)];
-          if (note && note.photos) openPhotoLightbox(note.photos, i);
-          return;
-        }
-        if (i < 0) return;
-        openPhotoLightbox(data.photos, i);
+        // 直接打开当前缩略图已绑定的凭证，独立于上传、分组及备注排序。
+        var img = btn.querySelector("img[data-src]");
+        if (!img) return;
+        C.photos.objectUrl(img.getAttribute("data-src"))
+          .then(function (url) { C.ui.lightbox([url], 0); })
+          .catch(function () { C.ui.toast("照片加载失败", "err"); });
       });
     });
-  }
-
-  function openPhotoLightbox(photos, index) {
-    Promise.all((photos || []).map(function (p) { return C.photos.objectUrl(p.url); }))
-      .then(function (urls) { C.ui.lightbox(urls, index); })
-      .catch(function () { C.ui.toast("照片加载失败", "err"); });
   }
 
   function loadDetail(no) {
@@ -667,9 +658,17 @@
     S.detailError = "";
     renderDetailPlaceholder();
     var seq = ++S.detailSeq;
-    C.http.get(API + "/review-orders/" + encodeURIComponent(no), buildFilters())
+    C.http.get(API + "/review-orders/" + encodeURIComponent(no), S.locating ? { locate: true } : buildFilters())
       .then(function (data) {
         if (seq !== S.detailSeq) return;
+        if (S.locating) {
+          S.locating = false;
+          var day = C.fmt.dayKey(data.purchased_at);
+          S.filters = { start_date: day, end_date: day, q: "", abnormal: 0, issue_type: "" };
+          if (el("rv-start")) buildActions(el("top-actions"));
+          renderChips();
+          loadList();
+        }
         S.detail = data;
         S.selected = no;
         S.detailLoading = false;
@@ -683,9 +682,9 @@
       });
   }
 
-  function selectOrder(no, discard) {
+  function selectOrder(no, discard, locate) {
     if (!no || S.submitting) return;
-    if (no === S.selected) {
+    if (no === S.selected && !locate) {
       if (S.detailLoading) return;
       var row = S.list.find(function (it) { return it.order_no === no; });
       if (S.detail && !S.detailError && row &&
@@ -698,7 +697,7 @@
         bodyHTML: "切换将丢弃未提交的备注和未上传的照片。",
         buttons: [
           {text: "继续填写", onClick: function (close) { close(); }},
-          {text: "放弃并切换", kind: "danger", onClick: function (close) { close(); selectOrder(no, true); }}
+          {text: "放弃并切换", kind: "danger", onClick: function (close) { close(); selectOrder(no, true, locate); }}
         ]
       });
       return;
@@ -706,6 +705,7 @@
     S.detail = null;
     S.priceSeq++;
     S.selected = no;
+    S.locating = !!locate;
     S.pendingPhotos = [];
     S.failedPhotos = [];
     loadDetail(no);
@@ -1055,7 +1055,7 @@
   function onShow(params) {
     buildActions(el("top-actions"));
     loadList();
-    if (params && params.order_no) selectOrder(params.order_no);
+    if (params && params.order_no) selectOrder(params.order_no, false, true);
   }
 
   C.page("review", {
